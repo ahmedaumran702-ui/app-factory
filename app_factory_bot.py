@@ -1035,14 +1035,9 @@ def handle_update(state, update):
 
 def poll_once(state, timeout):
     if not state.get("initialized"):
-        first = api("getUpdates", {"offset": -1, "timeout": 0}, timeout=30)
-        ups = first.get("result") or []
-        if ups:
-            state["offset"] = ups[-1]["update_id"] + 1
         state["initialized"] = True
         save_state(state)
-        log("initialized at offset", state["offset"])
-        return 0
+        log("first run: processing any pending messages")
     res = api("getUpdates", {"offset": state.get("offset", 0), "timeout": timeout,
                              "allowed_updates": ["message", "callback_query"]},
               timeout=timeout + 20)

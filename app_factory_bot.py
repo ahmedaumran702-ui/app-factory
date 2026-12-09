@@ -2001,6 +2001,12 @@ def wants_voice(text):
     return any(w in t for w in VOICE_WORDS)
 
 
+MODE_AGENTS = {
+    "web": ("صانع صفحات", "أنت تبني صفحة هبوط HTML/CSS كاملة في ملف واحد، حديثة ومتجاوبة، وتشرح إزاي يشغلها."),
+    "game": ("صانع ألعاب", "أنت تبني لعبة متصفح صغيرة في ملف HTML واحد بجافاسكريبت، وتشرح التحكم."),
+    "scene": ("مشاهد 3D", "أنت تبني مشهد ثلاثي الأبعاد بـ three.js في ملف HTML واحد، وتشرح إزاي يشغله."),
+}
+
 AGENT_ROLES = {
     "builder": ("المهندس", "أنت مهندس تطبيقات أندرويد. ترد بخطوات تنفيذية دقيقة وكود جاهز."),
     "researcher": ("الباحث", "أنت باحث. تلخص بمصادر ولينكات، وتفرّق بين المؤكد والمشكوك فيه."),
@@ -2014,6 +2020,9 @@ def agents_menu():
     lines = ["الوكلاء اللي عندي:"]
     for key, (label, desc) in AGENT_ROLES.items():
         lines.append("• %s — %s\n  /agent %s" % (label, desc[:70], key))
+    for key, (label, desc) in MODE_AGENTS.items():
+        lines.append("• %s — %s\n  /agent %s" % (label, desc[:70], key))
+    lines.append("• وضع المعركة — موديلين يردوا على نفس السؤال وأنا أوريك الاتنين\n  /agent battle")
     lines.append("")
     lines.append("اختار واحد، أو /agent auto عشان أنا أختار المناسب لكل رسالة.")
     return "\n".join(lines)
@@ -2021,10 +2030,39 @@ def agents_menu():
 
 def pick_agent(text):
     t = (text or "").lower()
-    for key, (label, _) in AGENT_ROLES.items():
-        if key in t or label in text:
-            return key
+    if "battle" in t or "معركة" in text:
+        return "battle"
+    for table in (AGENT_ROLES, MODE_AGENTS):
+        for key, (label, _) in table.items():
+            if key in t or label in text:
+                return key
     return ""
+
+
+def battle_reply(question):
+    """وضع المعركة: موديلين مختلفين يردوا على نفس السؤال، وكل رد باسمه."""
+    pool = rotated_pool()
+    picked, seen = [], set()
+    for e in pool:
+        if e["label"] in seen:
+            continue
+        seen.add(e["label"])
+        picked.append(e)
+        if len(picked) == 2:
+            break
+    if not picked:
+        return None
+    out = []
+    for e in picked:
+        try:
+            txt = call_model(e, IDENTITY + "\n" + CHAT_STYLE, question[:1200], timeout=45)
+        except Exception:
+            txt = None
+        if txt:
+            out.append("🤖 %s:\n%s" % (e["label"], txt[:1200]))
+    if not out:
+        return None
+    return ("⚔️ وضع المعركة — نفس السؤال، موديلين:\n\n" + "\n\n————\n\n".join(out))[:3500]
 
 
 def ai_chat(question, want_voice=False):
@@ -2035,6 +2073,8 @@ def ai_chat(question, want_voice=False):
     role = (CURRENT_ROLE.get("key") or "")
     if role and role in AGENT_ROLES:
         system += "\n" + AGENT_ROLES[role][1]
+    elif role and role in MODE_AGENTS:
+        system += "\n" + MODE_AGENTS[role][1]
     if want_voice:
         system += ("\nالمستخدم طالب رد صوتي: خلي الرد أقل من 600 حرف، منطوق وطبيعي، "
                    "من غير إيموجي ولا رموز ولا عناوين ولا نقط، وجمل كاملة.")
@@ -2487,13 +2527,14 @@ def handle_update(state, update):
             save_state(state)
             send(chat_id, "تمام، هختار الوكيل المناسب لكل رسالة لوحدها.")
             return
-        key = arg if arg in AGENT_ROLES else pick_agent(arg)
+        key = arg if (arg in AGENT_ROLES or arg in MODE_AGENTS or arg == "battle") else pick_agent(arg)
         if not key:
             send(chat_id, agents_menu())
             return
         u["agent"] = key
         save_state(state)
-        send(chat_id, "تمام، الوكيل اللي معاك دلوقتي: %s" % AGENT_ROLES[key][0])
+        label = (AGENT_ROLES.get(key) or MODE_AGENTS.get(key) or ("وضع المعركة",))[0]
+        send(chat_id, "تمام، الوكيل اللي معاك دلوقتي: %s" % label)
         return
     if text.startswith("/new"):
         start_new(chat_id, u)
@@ -2620,6 +2661,11 @@ def handle_update(state, update):
                 send(chat_id, res[:3500])
                 return
             send(chat_id, "المتصفح مش متاح دلوقتي. جرب تاني بعد شوية.")
+            return
+        elif AI_ENABLED and (u.get("agent") == "battle"):
+            send(chat_id, "وضع المعركة... ⚔️")
+            res = battle_reply(text)
+            send(chat_id, res or "مقدرتش أجيب ردين دلوقتي، جرب تاني.")
             return
         elif AI_ENABLED:
             want_voice = reply_voice or wants_voice(text)

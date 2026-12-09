@@ -1259,6 +1259,193 @@ public class MainActivity extends Activity {{
 """
 
 
+# =====================================================================
+# 4d) الوكيل العام: متصفح حقيقي (Playwright) ينفذ مهام على أي موقع
+# =====================================================================
+
+WEB_READY = {"ok": False, "tried": False}
+
+# حساب جوجل بتاع البوت (لكل المستخدمين). بيتقرأ من أسرار المستودع، مش من الشات.
+BOT_GOOGLE_EMAIL = os.environ.get("BOT_GOOGLE_EMAIL", "")
+BOT_GOOGLE_PASSWORD = os.environ.get("BOT_GOOGLE_PASSWORD", "")
+OWNER_CHAT_ID = int(os.environ.get("OWNER_CHAT_ID", "7784426496"))
+
+
+def ensure_browser():
+    """يتأكد إن Playwright و Chromium موجودين (تنزيل مجاني مرة واحدة لكل تشغيل)."""
+    if WEB_READY["tried"]:
+        return WEB_READY["ok"]
+    WEB_READY["tried"] = True
+    try:
+        import playwright  # noqa
+    except ImportError:
+        log("installing playwright")
+        try:
+            subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "playwright"],
+                           timeout=900, capture_output=True)
+        except Exception as e:  # noqa
+            log("pip playwright failed", repr(e)[:120])
+    try:
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as p:
+            br = p.chromium.launch(args=["--no-sandbox"])
+            br.close()
+        WEB_READY["ok"] = True
+        log("browser ready")
+        return True
+    except Exception as e:  # noqa
+        log("chromium launch failed, installing", repr(e)[:140])
+    try:
+        subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"],
+                       timeout=1200, capture_output=True)
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as p:
+            br = p.chromium.launch(args=["--no-sandbox"])
+            br.close()
+        WEB_READY["ok"] = True
+        log("browser installed and ready")
+    except Exception as e:  # noqa
+        log("browser install failed", repr(e)[:160])
+    return WEB_READY["ok"]
+
+
+def page_elements(pg, limit=18):
+    """قائمة العناصر اللي ينفع يتعامل معاها في الصفحة (مش شريط عنوان المتصفح)."""
+    items = []
+    try:
+        data = pg.evaluate("""() => {
+            const out = [];
+            document.querySelectorAll('input,textarea,button,a,select').forEach(el => {
+                const r = el.getBoundingClientRect();
+                if (r.width < 2 || r.height < 2) return;
+                const txt = (el.innerText || el.value || '').trim().slice(0, 40);
+                const label = (el.getAttribute('aria-label') || el.getAttribute('placeholder') ||
+                               el.getAttribute('name') || el.id || '').slice(0, 40);
+                const kind = el.tagName.toLowerCase() + (el.type ? '[' + el.type + ']' : '');
+                if (!txt && !label) return;
+                out.push(kind + ' | ' + label + ' | ' + txt);
+            });
+            return out.slice(0, 60);
+        }""")
+        for row in data or []:
+            if row not in items:
+                items.append(row)
+    except Exception as e:  # noqa
+        log("elements read failed", repr(e)[:100])
+    return "\n".join(items[:limit])
+
+
+def page_digest(pg, limit=2200):
+    """نص الصفحة + العناصر القابلة للاستخدام، اللي الموديل بيقراهم عشان يقرر."""
+    try:
+        txt = pg.inner_text("body", timeout=15000)
+    except Exception:
+        try:
+            txt = pg.content()
+        except Exception:
+            txt = ""
+    txt = re.sub(r"\n{3,}", "\n\n", (txt or "").strip())
+    return txt[:limit] + "\n\n[عناصر الصفحة]\n" + page_elements(pg)
+
+
+WEB_SYSTEM = (
+    "إنت وكيل بيستخدم متصفح كروم حقيقي عشان ينفذ مهمة على موقع نت بالنيابة عن المستخدم.\n"
+    "معاك عنوان الصفحة الحالية، ونصها، والخطوات اللي عملتها قبل كده.\n"
+    "اختار خطوة واحدة بس في كل مرة، وأرجع JSON فقط بدون أي شرح:\n"
+    '{"action":"goto","url":"https://..."}\n'
+    '{"action":"click","text":"نص الزرار أو اللينك"}\n'
+    '{"action":"fill","label":"اسم أو وصف الحقل","value":"القيمة"}\n'
+    '{"action":"press","key":"Enter"}\n'
+    '{"action":"done","answer":"الخلاصة النهائية للمستخدم بالعربي المصري"}\n'
+    "قواعد: استخدم بس العناصر اللي في قسم [عناصر الصفحة] (شريط عنوان المتصفح مش منها). "
+    "متكررش نفس الخطوة اللي فشلت. لو وصلت للمعلومة أو خلصت المهمة استخدم done. "
+    "لو الصفحة فيها تسجيل دخول جوجل والبوت عنده حساب، املأه. ممنوع أي دفع أو شراء."
+)
+
+
+def _web_action(pg, act):
+    """تنفيذ خطوة واحدة على المتصفح. بيرجع وصف اللي حصل."""
+    a = (act.get("action") or "").lower()
+    if a == "goto":
+        url = act.get("url") or ""
+        if not url.startswith(("http://", "https://")):
+            return "رابط غير صالح"
+        pg.goto(url, timeout=45000, wait_until="domcontentloaded")
+        return "فتحت %s" % url
+    if a == "click":
+        text = (act.get("text") or "").strip()
+        for sel in ("text=%s" % text, "a:has-text('%s')" % text, "button:has-text('%s')" % text):
+            try:
+                pg.click(sel, timeout=5000)
+                return "دست على %s" % text
+            except Exception:
+                continue
+        return "ملقيتش حاجة اسمها %s" % text
+    if a == "fill":
+        label = (act.get("label") or "").strip()
+        value = act.get("value") or ""
+        for sel in ("input[aria-label*='%s']" % label, "input[placeholder*='%s']" % label,
+                    "input[name*='%s']" % label, "input[type='email']", "input[type='password']"):
+            try:
+                pg.fill(sel, value, timeout=3000)
+                return "كتبت في %s" % label
+            except Exception:
+                continue
+        return "ملقيتش حقل %s" % label
+    if a == "press":
+        pg.keyboard.press(act.get("key") or "Enter")
+        return "دست %s" % (act.get("key") or "Enter")
+    return "خطوة غير معروفة"
+
+
+def web_agent(chat_id, goal, max_steps=8):
+    """ينفذ مهمة على موقع بمتصفح حقيقي. بيرجع نص النتيجة أو None."""
+    if not ensure_browser():
+        return None
+    from playwright.sync_api import sync_playwright
+    steps = []
+    try:
+        with sync_playwright() as p:
+            br = p.chromium.launch(args=["--no-sandbox"])
+            ctx = br.new_context(locale="ar-EG", user_agent=USER_AGENT)
+            pg = ctx.new_page()
+            pg.set_default_timeout(30000)
+            for i in range(max_steps):
+                digest = page_digest(pg)
+                user = ("المهمة: %s\n\nالخطوات السابقة:\n%s\n\nالصفحة الحالية: %s\n\nنص الصفحة:\n%s"
+                        % (goal[:400], "\n".join(steps[-6:]) or "لا شيء",
+                           pg.url, digest))
+                label, raw = ask_models(WEB_SYSTEM, user, max_tries=4, timeout=50)
+                act = _extract_json(_clean_model_text(raw or ""))
+                if not act:
+                    steps.append("رد الموديل مش مفهوم")
+                    continue
+                if (act.get("action") or "").lower() == "done":
+                    ans = (act.get("answer") or "").strip()
+                    log("web task done in", i + 1, "steps")
+                    return ans or "خلصت المهمة."
+                # تسجيل دخول جوجل بحساب البوت لو الطلب عليه
+                if BOT_GOOGLE_EMAIL and "accounts.google.com" in pg.url and act.get("action") == "fill":
+                    lab = (act.get("label") or "").lower()
+                    if "password" in lab or "كلمة" in lab:
+                        act["value"] = BOT_GOOGLE_PASSWORD
+                res = _web_action(pg, act)
+                steps.append("%s -> %s" % (json.dumps(act, ensure_ascii=False)[:120], res))
+                log("web step", i + 1, res[:80])
+            final = page_digest(pg, 900)
+            return "وصلت لآخر خطوة. آخر حاجة في الصفحة: %s" % final[:600]
+    except Exception as e:  # noqa
+        log("web agent failed", repr(e)[:160])
+        return None
+
+
+def looks_like_web_task(text):
+    t = (text or "").lower()
+    words = ("افتح موقع", "ادخل على", "ادخل علي", "سجل دخول", "سجّل دخول", "اعمل حساب",
+             "احجز", "املأ", "املأ الفورم", "نفذ مهمة", "موقع ", "website", "browser")
+    return any(w in t for w in words)
+
+
 def tg_download(file_id):
     """ينزّل ملف من تليجرام ويرجع البايتات (حد 20 ميجا)."""
     r = api("getFile", {"file_id": file_id})
@@ -1981,6 +2168,18 @@ def handle_update(state, update):
                 send(chat_id, "اسم مين يتحط في التطبيق؟ اكتب الاسم زي ما تحب يظهر، أو اكتب: بدون")
                 return
             send(chat_id, "مقدرتش أجهزه أوتوماتيك. نمشي خطوة خطوة.")
+        elif AI_ENABLED and looks_like_web_task(text):
+            send(chat_id, "بشتغل على المتصفح... ⏳")
+            res = web_agent(chat_id, text)
+            if res:
+                if reply_voice:
+                    ogg = tts_ogg(res, voice=u.get("voice"))
+                    if ogg and send_voice(chat_id, ogg, res[:900]).get("ok"):
+                        return
+                send(chat_id, res[:3500])
+                return
+            send(chat_id, "المتصفح مش متاح دلوقتي. جرب تاني بعد شوية.")
+            return
         elif AI_ENABLED:
             want_voice = reply_voice or wants_voice(text)
             ans = ai_chat(text, want_voice=want_voice)

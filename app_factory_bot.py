@@ -90,6 +90,9 @@ GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 POLL_URL = "https://text.pollinations.ai/openai"
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+ARENA_API_KEY = os.environ.get("ARENA_API_KEY", "")
+ARENA_BASE = os.environ.get("ARENA_BASE_URL", "https://api.arena.ai/v1")
+ARENA_MODEL = os.environ.get("ARENA_MODEL", "coding-router-preview")
 GEMINI_TTS_MODEL = os.environ.get("GEMINI_TTS_MODEL", "gemini-2.5-flash-preview-tts")
 GEMINI_VOICE = os.environ.get("GEMINI_VOICE", "Kore")
 
@@ -1863,11 +1866,14 @@ def looks_like_app(text):
 GEMINI_TEXT_MODELS = [("Gemini 3.5 Flash", "gemini-3.5-flash"),
                       ("Gemini Flash-Lite", "gemini-flash-lite-latest")]
 MODEL_ROTATION = {"i": 0}
+CURRENT_ROLE = {"key": ""}
 
 
 def model_pool():
     """كل الموديلات المجانية المتاحة: Gemini بمفتاح + اللي من غير مفتاح + Pollinations."""
     pool = []
+    if ARENA_API_KEY:
+        pool.append({"label": "Arena", "kind": "arena", "target": ARENA_MODEL})
     if GEMINI_API_KEY:
         for label, model in GEMINI_TEXT_MODELS:
             pool.append({"label": label, "kind": "gemini", "target": model})
@@ -1903,11 +1909,31 @@ def _gemini_text(model, system, user, timeout=60, json_mode=False):
     return _clean_model_text(txt) or None
 
 
+def _openai_compat(base, key, model, system, user, timeout=60, json_mode=False):
+    """أي بوابة متوافقة مع OpenAI (زي Arena): base URL + مفتاح + موديل."""
+    url = base.rstrip("/") + "/chat/completions"
+    body = {"model": model,
+            "messages": [{"role": "system", "content": system},
+                         {"role": "user", "content": user}]}
+    if json_mode:
+        body["response_format"] = {"type": "json_object"}
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"),
+                                 headers={"Content-Type": "application/json",
+                                          "Authorization": "Bearer " + key})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        out = json.loads(r.read().decode("utf-8", "replace"))
+    txt = ((out.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+    return _clean_model_text(txt) or None
+
+
 def call_model(entry, system, user, timeout=45, json_mode=False):
     """ينادي موديل واحد ويرجع النص، أو None لو فشل."""
     kind = entry["kind"]
     if kind == "gemini":
         return _gemini_text(entry["target"], system, user, timeout=timeout, json_mode=json_mode)
+    if kind == "arena":
+        return _openai_compat(ARENA_BASE, ARENA_API_KEY, entry["target"], system, user,
+                              timeout=timeout, json_mode=json_mode)
     if kind == "nokey":
         prompt = system + "\n\n" + user
         out = _get_json(entry["target"] + urllib.parse.quote(prompt, safe=""), timeout=timeout)
@@ -1975,11 +2001,40 @@ def wants_voice(text):
     return any(w in t for w in VOICE_WORDS)
 
 
+AGENT_ROLES = {
+    "builder": ("المهندس", "أنت مهندس تطبيقات أندرويد. ترد بخطوات تنفيذية دقيقة وكود جاهز."),
+    "researcher": ("الباحث", "أنت باحث. تلخص بمصادر ولينكات، وتفرّق بين المؤكد والمشكوك فيه."),
+    "reviewer": ("المراجع", "أنت مراجع صارم. تنتقد وتصحح وتذكر المخاطر قبل أي تنفيذ."),
+    "teacher": ("المعلم", "أنت مدرس. تشرح ببساطة وبأمثلة قصيرة، خطوة خطوة."),
+    "coder": ("المبرمج", "أنت مبرمج. تكتب كود كامل وشغال وتشرح إيه اللي عملته."),
+}
+
+
+def agents_menu():
+    lines = ["الوكلاء اللي عندي:"]
+    for key, (label, desc) in AGENT_ROLES.items():
+        lines.append("• %s — %s\n  /agent %s" % (label, desc[:70], key))
+    lines.append("")
+    lines.append("اختار واحد، أو /agent auto عشان أنا أختار المناسب لكل رسالة.")
+    return "\n".join(lines)
+
+
+def pick_agent(text):
+    t = (text or "").lower()
+    for key, (label, _) in AGENT_ROLES.items():
+        if key in t or label in text:
+            return key
+    return ""
+
+
 def ai_chat(question, want_voice=False):
     """رد عام من الموديلات المجانية (مش تطبيق). بيرجع نص أو None."""
     if not AI_ENABLED:
         return None
     system = IDENTITY + "\n" + CHAT_STYLE
+    role = (CURRENT_ROLE.get("key") or "")
+    if role and role in AGENT_ROLES:
+        system += "\n" + AGENT_ROLES[role][1]
     if want_voice:
         system += ("\nالمستخدم طالب رد صوتي: خلي الرد أقل من 600 حرف، منطوق وطبيعي، "
                    "من غير إيموجي ولا رموز ولا عناوين ولا نقط، وجمل كاملة.")
@@ -2395,6 +2450,7 @@ def handle_update(state, update):
     if not chat_id:
         return
     u = user(state, chat_id)
+    CURRENT_ROLE["key"] = u.get("agent") or ""
     name = msg.get("from", {}).get("first_name", "")
 
     voice = msg.get("voice") or msg.get("audio") or msg.get("video_note")
@@ -2420,6 +2476,24 @@ def handle_update(state, update):
         return
     if text.startswith("/help"):
         send(chat_id, HELP)
+        return
+    if text.startswith("/agents"):
+        send(chat_id, agents_menu())
+        return
+    if text.startswith("/agent"):
+        arg = text.split(maxsplit=1)[1].strip().lower() if len(text.split(maxsplit=1)) > 1 else ""
+        if arg in ("auto", "تلقائي", ""):
+            u["agent"] = ""
+            save_state(state)
+            send(chat_id, "تمام، هختار الوكيل المناسب لكل رسالة لوحدها.")
+            return
+        key = arg if arg in AGENT_ROLES else pick_agent(arg)
+        if not key:
+            send(chat_id, agents_menu())
+            return
+        u["agent"] = key
+        save_state(state)
+        send(chat_id, "تمام، الوكيل اللي معاك دلوقتي: %s" % AGENT_ROLES[key][0])
         return
     if text.startswith("/new"):
         start_new(chat_id, u)

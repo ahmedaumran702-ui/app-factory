@@ -220,6 +220,169 @@ STYLES = """<?xml version="1.0" encoding="utf-8"?>
 </resources>
 """
 
+COUNTER_JAVA = r"""package {pkg};
+
+import android.app.Activity;
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Bundle;
+import android.os.Vibrator;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+public class MainActivity extends Activity {{
+
+    private int count = 0;
+    private int target = 33;
+    private TextView number;
+    private TextView progress;
+    private TextView credit;
+
+    private int dp(int v) {{
+        return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+    }}
+
+    private LinearLayout.LayoutParams wrap() {{
+        return new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+    }}
+
+    private void buzz(int ms) {{
+        try {{
+            Vibrator v = (Vibrator) getSystemService(VIBRATOR_SERVICE);
+            if (v != null && v.hasVibrator()) v.vibrate(ms);
+        }} catch (Throwable ignored) {{}}
+    }}
+
+    private void render() {{
+        number.setText(String.valueOf(count));
+        int left = target - (count % target);
+        progress.setText("الهدف " + target + "  •  باقي " + left);
+    }}
+
+    private void tap() {{
+        count++;
+        if (count % target == 0) buzz(70); else buzz(12);
+        render();
+    }}
+
+    private Button makeButton(String label, int color, int sizeSp) {{
+        Button b = new Button(this);
+        b.setText(label);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp);
+        b.setTextColor(Color.WHITE);
+        b.setAllCaps(false);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(color);
+        bg.setCornerRadius(dp(22));
+        b.setBackground(bg);
+        return b;
+    }}
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {{
+        super.onCreate(savedInstanceState);
+        int primary = getResources().getColor(R.color.primary);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+        root.setGravity(Gravity.CENTER_HORIZONTAL);
+        root.setBackgroundColor(Color.parseColor("#FFFDF8"));
+        int pad = dp(18);
+        root.setPadding(pad, pad, pad, pad);
+
+        TextView header = new TextView(this);
+        header.setText(getString(R.string.app_name));
+        header.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
+        header.setTextColor(Color.WHITE);
+        header.setGravity(Gravity.CENTER);
+        header.setPadding(pad, dp(18), pad, dp(18));
+        GradientDrawable hbg = new GradientDrawable();
+        hbg.setColor(primary);
+        hbg.setCornerRadius(dp(18));
+        header.setBackground(hbg);
+        header.setFocusable(true);
+        header.setContentDescription(getString(R.string.app_name));
+        root.addView(header, wrap());
+
+        number = new TextView(this);
+        number.setText("0");
+        number.setTextSize(TypedValue.COMPLEX_UNIT_SP, 92);
+        number.setTextColor(primary);
+        number.setGravity(Gravity.CENTER);
+        number.setPadding(0, dp(26), 0, dp(6));
+        number.setFocusable(true);
+        number.setContentDescription("العدد الحالي");
+        root.addView(number, wrap());
+
+        progress = new TextView(this);
+        progress.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        progress.setTextColor(Color.parseColor("#5B5B5B"));
+        progress.setGravity(Gravity.CENTER);
+        progress.setPadding(0, 0, 0, dp(18));
+        progress.setFocusable(true);
+        root.addView(progress, wrap());
+
+        Button tapBtn = makeButton("سبّح  +1", primary, 30);
+        tapBtn.setContentDescription("زرار التسبيح، يزود العدد واحد");
+        tapBtn.setOnClickListener(new View.OnClickListener() {{
+            public void onClick(View v) {{ tap(); }}
+        }});
+        LinearLayout.LayoutParams tapLp = wrap();
+        tapLp.height = dp(150);
+        root.addView(tapBtn, tapLp);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+
+        Button reset = makeButton("تصفير", Color.parseColor("#8A8A8A"), 18);
+        reset.setContentDescription("تصفير العداد");
+        reset.setOnClickListener(new View.OnClickListener() {{
+            public void onClick(View v) {{ count = 0; buzz(30); render(); }}
+        }});
+        LinearLayout.LayoutParams halfLp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        halfLp.topMargin = dp(14);
+        row.addView(reset, halfLp);
+
+        Button targetBtn = makeButton("الهدف: 33", Color.parseColor("#3D7EA6"), 18);
+        targetBtn.setContentDescription("تغيير الهدف");
+        final Button tb = targetBtn;
+        targetBtn.setOnClickListener(new View.OnClickListener() {{
+            public void onClick(View v) {{
+                if (target == 33) target = 99; else if (target == 99) target = 1000; else target = 33;
+                tb.setText("الهدف: " + target);
+                render();
+            }}
+        }});
+        LinearLayout.LayoutParams halfLp2 = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        halfLp2.topMargin = dp(14);
+        row.addView(targetBtn, halfLp2);
+        root.addView(row, wrap());
+
+        credit = new TextView(this);
+        credit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        credit.setTextColor(Color.parseColor("#7A7A7A"));
+        credit.setGravity(Gravity.CENTER);
+        credit.setPadding(0, dp(22), 0, 0);
+        credit.setFocusable(true);
+        credit.setText(getString(R.string.credit));
+        if (getString(R.string.credit).length() > 0) root.addView(credit, wrap());
+
+        setContentView(root);
+        render();
+    }}
+}}
+"""
+
 MAIN_JAVA = r"""package {pkg};
 
 import android.app.Activity;
@@ -431,21 +594,25 @@ def generate_project(spec, workdir, chat_id=0):
 
     titles = "".join("        <item>%s</item>\n" % escape(s.get("title", "")) for s in sections)
     bodies = "".join("        <item>%s</item>\n" % escape(s.get("body", "")) for s in sections)
-    about = spec.get("about") or "تم إنشاء هذا التطبيق بواسطة %s." % BOT_TITLE
+    credit = (spec.get("credit") or "").strip()[:60]
+    about = spec.get("about") or (("تطوير: " + credit) if credit else "الإصدار %s" % ver)
     with open(os.path.join(res, "values", "strings.xml"), "w", encoding="utf-8") as f:
         f.write('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n'
                 '    <string name="app_name">%s</string>\n'
                 '    <string name="about">%s</string>\n'
+                '    <string name="credit">%s</string>\n'
                 '    <string name="start_url">%s</string>\n'
                 '    <string-array name="section_titles">\n%s    </string-array>\n'
                 '    <string-array name="section_bodies">\n%s    </string-array>\n'
                 '</resources>\n' % (escape(name), escape(about),
-                                     escape(spec.get("url") or "https://example.com"), titles, bodies))
+                                     escape(spec.get("url") or "https://example.com"), titles, bodies, escape(credit)))
 
     write_icon(os.path.join(res, "mipmap-xxhdpi", "ic_launcher.png"), color)
     with open(os.path.join(src, "MainActivity.java"), "w", encoding="utf-8") as f:
         if is_web:
             f.write(WEB_JAVA.format(pkg=pkg))
+        elif (spec.get("type") or "") == "counter":
+            f.write(COUNTER_JAVA.format(pkg=pkg))
         else:
             f.write(MAIN_JAVA.format(pkg=pkg,
                                      direction="View.LAYOUT_DIRECTION_RTL" if rtl else "View.LAYOUT_DIRECTION_LTR"))
@@ -599,7 +766,10 @@ AI_SYSTEM = (
     "- عربي فصيح مبسط، بدون إيموجي.\n"
     "- ممنوع تأليف آيات قرآنية أو أحاديث أو نسبتها للنبي. استخدم نصوصا مشهورة موثوقة فقط،"
     " ولو مش متأكد اكتب محتوى عام.\n"
-    "- المحتوى يخدم طلب المستخدم مباشرة."
+    "- المحتوى يخدم طلب المستخدم مباشرة.\n"
+    "- لو الطلب تطبيق أزرار أو عدّاد (زي السبحة أو التسبيح أو عدّاد)، أرجع:\n"
+    '  {"type": "counter", "app_name": "..."} مع sections فاضية.\n'
+    "- غير كده سيب النوع content."
 )
 
 
@@ -654,9 +824,14 @@ def clean_spec(obj):
         b = str(s.get("body") or "").strip()[:MAX_SECTION_CHARS]
         if t and b:
             secs.append({"title": t, "body": b})
-    if not name or not secs:
+    kind = str(obj.get("type") or "content").strip().lower()
+    if kind not in ("content", "web", "counter"):
+        kind = "content"
+    if not name:
         return None
-    return {"app_name": name, "sections": secs}
+    if kind != "counter" and not secs:
+        return None
+    return {"app_name": name, "sections": secs, "type": kind}
 
 
 def tg_download(file_id):
@@ -703,6 +878,44 @@ def transcribe_audio(data, ext="ogg"):
     except Exception as e:
         log("stt failed", repr(e)[:200])
         return None
+
+
+APP_WORDS = ("تطبيق", "تطبيقات", "برنامج", "ابني", "ابنِ", "اعملي", "اعمل", "اصنع",
+             "app", "apk", "ابلكيشن", "موقع", "لعبة", "سبحة", "عداد", "عدّاد")
+
+
+def looks_like_app(text):
+    t = (text or "").lower()
+    return any(w in t for w in APP_WORDS)
+
+
+def ai_chat(question):
+    """رد عام من النماذج المجانية (مش تطبيق). بيرجع نص أو None."""
+    if not AI_ENABLED:
+        return None
+    prompt = ("أنت مساعد ذكي ودود. رد بالعربي المصري البسيط، رد مختصر ومباشر "
+              "من غير مقدمات ولا مقدمات طويلة، وخلي الرد أقل من 800 حرف.\n\n"
+              "رسالة المستخدم:\n" + question[:1200])
+    quoted = urllib.parse.quote(prompt, safe="")
+    for label, base in NOKEY_TEXT_MODELS[:4]:
+        try:
+            out = _get_json(base + quoted, timeout=40)
+            txt = _clean_model_text(out.get("response") or out.get("text") or "")
+            if txt:
+                log("chat ok via", label, "chars:", len(txt))
+                return txt
+        except Exception as e:
+            log("chat failed via", label, repr(e)[:140])
+    try:
+        out = _post_json(POLL_URL, {"model": "openai",
+                                    "messages": [{"role": "user", "content": prompt}]})
+        txt = _clean_model_text((out.get("choices") or [{}])[0].get("message", {}).get("content") or "")
+        if txt:
+            log("chat ok via pollinations chars:", len(txt))
+            return txt
+    except Exception as e:
+        log("chat failed via pollinations", repr(e)[:140])
+    return None
 
 
 def ai_spec(request_text):
@@ -872,6 +1085,9 @@ def confirm_screen(chat_id, u):
     if d.get("type") == "web":
         lines.append("النوع: تطبيق لموقع")
         lines.append("الرابط: %s" % d.get("url", ""))
+    elif d.get("type") == "counter":
+        lines.append("النوع: تطبيق أزرار وعدّاد")
+        lines.append("فيه زرار كبير بيزوّد العدد، وزرار تصفير، وزرار لتغيير الهدف (33 / 99 / 1000).")
     else:
         lines.append("النوع: تطبيق محتوى")
         lines.append("عدد الأقسام: %d" % len(secs))
@@ -880,6 +1096,7 @@ def confirm_screen(chat_id, u):
         if len(secs) > 5:
             lines.append("• ...")
     lines.append("")
+    lines.append("حقوق التطبيق: %s" % (d.get("credit") or "بدون اسم"))
     if d.get("ai"):
         lines.append("المحتوى ده مولّد بالذكاء الاصطناعي، راجعه قبل النشر.")
     lines.append("أبني التطبيق؟")
@@ -1064,6 +1281,12 @@ def handle_update(state, update):
         u["stage"] = "rename"
         send(chat_id, "اكتب الاسم الجديد للتطبيق.")
         return
+    if stage == "credit":
+        credit = "" if text.strip() in ("بدون", "لا", "مفيش", "none", "-") else text.strip()[:60]
+        u["draft"]["credit"] = credit
+        u["stage"] = "confirm"
+        confirm_screen(chat_id, u)
+        return
     if stage == "rename":
         if len(text) < 2:
             send(chat_id, "الاسم قصير. اكتب اسم أوضح.")
@@ -1100,18 +1323,29 @@ def handle_update(state, update):
         send(chat_id, "استنى شوية، التطبيق لسه بيتبني ⏳")
         return
 
-    # idle / unknown: رسالة عادية = طلب تطبيق بكلامه
+    # idle / unknown: طلب تطبيق، أو سؤال عام (البوت بيعمل حاجات كتير مش بس تطبيقات)
     if len(text) >= 2:
-        if AI_ENABLED:
+        if AI_ENABLED and looks_like_app(text):
             send(chat_id, "بجهز طلبك... ⏳")
             spec = ai_spec(text)
             if spec:
+                if re.search(r"سبح|تسبيح|عداد|عدّاد|counter", text):
+                    spec["type"] = "counter"
+                    spec["sections"] = []
                 u["draft"] = {"app_name": spec["app_name"],
-                              "sections": spec["sections"], "ai": True}
-                u["stage"] = "confirm"
-                confirm_screen(chat_id, u)
+                              "sections": spec.get("sections") or [],
+                              "type": spec.get("type") or "content", "ai": True}
+                u["stage"] = "credit"
+                send(chat_id, "اسم مين يتحط في التطبيق؟ اكتب الاسم زي ما تحب يظهر، أو اكتب: بدون")
                 return
             send(chat_id, "مقدرتش أجهزه أوتوماتيك. نمشي خطوة خطوة.")
+        elif AI_ENABLED:
+            ans = ai_chat(text)
+            if ans:
+                send(chat_id, ans[:3500])
+                return
+            send(chat_id, "مقدرتش أرد دلوقتي، جرب تاني بعد شوية.")
+            return
         u["draft"] = {"app_name": text[:60]}
         u["stage"] = "ask_content"
         send(chat_id, "تمام، اسم التطبيق: %s" % u["draft"]["app_name"])

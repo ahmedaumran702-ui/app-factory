@@ -1022,11 +1022,32 @@ def _get_json(url, timeout=45):
         return json.loads(r.read().decode("utf-8", "replace"))
 
 
+def _scrub_leak(t):
+    """يشيل أي كلام من الموديل بيتكلم فيه مع نفسه أو عن البرومبت."""
+    if not t:
+        return t
+    t = re.split(r"(?i)\[main frame", t)[0]
+    t = re.sub(r"(?i)let'?s refine:?", " ", t)
+    keep = []
+    for ln in t.splitlines():
+        s = ln.strip()
+        low = s.lower()
+        if s.startswith("(") and any(k in low for k in ("prompt", "wait", "refine", "character", "system")):
+            continue
+        if any(k in low for k in ("prompt says", "break character", "i shouldn't", "let's refine")):
+            continue
+        if low.startswith(("wait,", "hmm,", "okay, so")):
+            continue
+        keep.append(ln)
+    out = "\n".join(keep).strip()
+    return re.sub(r"\n{3,}", "\n\n", out)
+
+
 def _clean_model_text(t):
     t = t or ""
     t = re.sub(r"(?is) thinking.*?</think>", " ", t)
     t = re.sub(r"(?is)<thinking>.*?</thinking>", " ", t)
-    return t.strip()
+    return _scrub_leak(t).strip()
 
 
 def _extract_json(text):
@@ -1500,6 +1521,43 @@ def transcribe_audio(data, ext="ogg"):
 APP_NOUNS = ("تطبيق", "تطبيقات", "ابلكيشن", "أبلكيشن", "ابليكيشن", "apk", "برنامج",
              "لعبة", "لعبه", "game app")
 APP_VERBS = ("اعمل", "اعملي", "ابني", "ابنِ", "اصنع", "عايز", "محتاج", "عندي فكرة")
+
+
+GH_WORDS = ("جيت هاب", "جيتهاب", "جيثب", "جت هاب", "github")
+
+
+def looks_like_github_search(text):
+    """بحث حقيقي على GitHub: لازم كلمة GitHub + فعل بحث."""
+    t = (text or "").lower()
+    if not any(w in t for w in GH_WORDS):
+        return False
+    return any(v in t for v in ("ابحث", "دور", "بحث", "هات", "جيب", "لاقي", "search", "find"))
+
+
+def github_search_reply(text):
+    """نتايج بحث GitHub في شكل قائمة قصيرة بلينكات، ومش بيرجع فاضي أبداً."""
+    q = text or ""
+    for w in GH_WORDS:
+        q = re.sub(re.escape(w), " ", q, flags=re.I)
+    for v in ("ابحث لي في", "ابحث لي", "ابحث في", "دور لي على", "دور على", "دور لي",
+              "هات لي", "جيب لي", "بحث عن", "ابحث", "دور", "هات", "جيب", "لاقي",
+              "search for", "search", "find"):
+        q = re.sub(re.escape(v), " ", q, flags=re.I)
+    q = re.sub(r"\b(عن|في|على|لي|من فضلك|لو سمحت|يا)\b", " ", q)
+    q = re.sub(r"\s+", " ", q).strip(" .،:!?-")
+    if len(q) < 2:
+        q = "android app"
+    found = gh_search(q, limit=5)
+    if not found:
+        return ("مش لاقي نتايج من GitHub دلوقتي. تقدر تدور بنفسك على: "
+                "https://github.com/search?q=%s&type=repositories" % urllib.parse.quote(q))
+    lines = ["نتايج البحث على GitHub عن: %s" % q, ""]
+    for name, url, desc in found:
+        d = (desc or "").strip()
+        lines.append("• %s\n%s%s" % (name, url, ("\n" + d[:110]) if d else ""))
+    lines.append("")
+    lines.append("قولي اسم أي واحد فيهم لو عايز تفاصيل أكتر.")
+    return "\n".join(lines)[:3500]
 
 
 def looks_like_app(text):
@@ -2158,6 +2216,10 @@ def handle_update(state, update):
 
     # idle / unknown: طلب تطبيق، أو سؤال عام (البوت بيعمل حاجات كتير مش بس تطبيقات)
     if len(text) >= 2:
+        if looks_like_github_search(text):
+            send(chat_id, "بدور على GitHub... 🔎")
+            send(chat_id, github_search_reply(text))
+            return
         if AI_ENABLED and looks_like_app(text):
             send(chat_id, "بجهز طلبك... ⏳")
             spec = ai_spec(text)
@@ -2238,6 +2300,12 @@ def poll_once(state, timeout):
             handle_update(state, up)
         except Exception:
             log("handler error", traceback.format_exc())
+            try:
+                chat = ((up.get("message") or {}).get("chat") or {}).get("id")
+                if chat:
+                    send(chat, "حصلت مشكلة مؤقتة عندي في الرسالة دي. جرّب تبعت تاني بعد لحظة.")
+            except Exception:
+                log("error reply failed", traceback.format_exc()[:300])
         save_state(state)
     return len(ups)
 

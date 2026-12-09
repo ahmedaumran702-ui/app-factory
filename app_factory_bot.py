@@ -757,8 +757,21 @@ def api_multipart(method, fields, file_field, file_path, timeout=180):
         return {"ok": False, "description": str(e)}
 
 
+# رد بالخاصية الأصلية في تليجرام: كل رد بيكون رد على رسالة المستخدم نفسها
+REPLY_TO = {"id": 0}
+
+
+def _with_reply(payload):
+    rid = REPLY_TO.get("id") or 0
+    if rid:
+        payload["reply_parameters"] = {"message_id": int(rid),
+                                       "allow_sending_without_reply": True}
+    return payload
+
+
 def send(chat_id, text, keyboard=None):
-    payload = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
+    payload = _with_reply({"chat_id": chat_id, "text": text,
+                           "disable_web_page_preview": True})
     if keyboard:
         payload["reply_markup"] = {"inline_keyboard": keyboard}
     return api("sendMessage", payload)
@@ -773,6 +786,10 @@ def send_voice(chat_id, path, caption=""):
     fields = {"chat_id": str(chat_id)}
     if caption:
         fields["caption"] = caption[:1000]
+    rid = REPLY_TO.get("id") or 0
+    if rid:
+        fields["reply_parameters"] = json.dumps({"message_id": int(rid),
+                                                 "allow_sending_without_reply": True})
     return api_multipart("sendVoice", fields, "voice", path)
 
 
@@ -1395,6 +1412,7 @@ def handle_update(state, update):
     if "callback_query" in update:
         cb = update["callback_query"]
         chat_id = cb["message"]["chat"]["id"]
+        REPLY_TO["id"] = cb["message"].get("message_id") or 0
         u = user(state, chat_id)
         answer_cb(cb["id"])
         data = cb.get("data", "")
@@ -1429,6 +1447,7 @@ def handle_update(state, update):
         return
     chat = msg.get("chat", {})
     chat_id = chat.get("id")
+    REPLY_TO["id"] = msg.get("message_id") or 0
     text = (msg.get("text") or "").strip()
     if not chat_id:
         return

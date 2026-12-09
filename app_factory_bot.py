@@ -66,6 +66,25 @@ GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 POLL_URL = "https://text.pollinations.ai/openai"
+
+# النماذج المجانية اللي من غير مفتاح، زي ما هي في إضافة SmartScribe Pro
+# (Nexus gateway + Gemini عبر duckdns + Pollinations). الاسم اللي بيتسجل في اللوج.
+NEXUS = "https://nexus-gateway.schoolofmindlight.workers.dev/chat?model=%s&text="
+NOKEY_TEXT_MODELS = [
+    ("GPT-5 mini", NEXUS % "openai/gpt-5-mini"),
+    ("Gemini 2.5 Flash-Lite", NEXUS % "google/gemini-2.5-flash-lite"),
+    ("Qwen3 32B", NEXUS % "qwen/qwen3-32b"),
+    ("DeepSeek V3", NEXUS % "deepseek/deepseek-chat"),
+    ("Qwen2.5-Coder 32B", NEXUS % "qwen/qwen-coder-32b"),
+    ("Gemini 3.7 Flash", "https://bokachda.duckdns.org/ask-ai?question="),
+    ("Nexus مال وأعمال", NEXUS % "wealth/starter"),
+    ("Luna علاقات", NEXUS % "relationship/luna"),
+    ("Story Muse", NEXUS % "storyteller/story_muse"),
+    ("Novel Crafter", NEXUS % "storyteller/novel_crafter"),
+    ("Roleplay", NEXUS % "storyteller/roleplay"),
+    ("Destiny أبراج", NEXUS % "destiny/default"),
+    ("Travel Guide", NEXUS % "tourism/trip_scout"),
+]
 STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 STT_MODEL = os.environ.get("STT_MODEL", "whisper-large-v3-turbo")
 MAX_VOICE_SECONDS = int(os.environ.get("MAX_VOICE_SECONDS", "180"))
@@ -593,6 +612,19 @@ def _post_json(url, payload, headers=None, timeout=70):
         return json.loads(r.read().decode("utf-8"))
 
 
+def _get_json(url, timeout=45):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def _clean_model_text(t):
+    t = t or ""
+    t = re.sub(r"(?is) thinking.*?</think>", " ", t)
+    t = re.sub(r"(?is)<thinking>.*?</thinking>", " ", t)
+    return t.strip()
+
+
 def _extract_json(text):
     if not text:
         return None
@@ -677,28 +709,35 @@ def ai_spec(request_text):
     """يولّد مواصفات التطبيق من وصف حر. بيرجع None لو فشل."""
     if not AI_ENABLED:
         return None
-    msgs = [{"role": "system", "content": AI_SYSTEM},
-            {"role": "user", "content": request_text[:1500]}]
-    providers = []
-    if GROQ_API_KEY:
-        providers.append("groq")
-    providers.append("pollinations")
-    for prov in providers:
+    prompt = AI_SYSTEM + "\n\nطلب المستخدم:\n" + request_text[:1500]
+    quoted = urllib.parse.quote(prompt, safe="")
+    tries = 0
+    for label, base in NOKEY_TEXT_MODELS:
+        if tries >= 6:
+            break
+        tries += 1
         try:
-            if prov == "groq":
-                out = _post_json(GROQ_URL, {"model": GROQ_MODEL, "messages": msgs,
-                                            "max_tokens": 3000, "temperature": 0.5},
-                                 {"Authorization": "Bearer " + GROQ_API_KEY})
-            else:
-                out = _post_json(POLL_URL, {"model": "openai", "messages": msgs, "max_tokens": 3000})
-            content = (out.get("choices") or [{}])[0].get("message", {}).get("content") or ""
-            spec = clean_spec(_extract_json(content))
+            out = _get_json(base + quoted)
+            content = out.get("response") or out.get("text") or ""
+            spec = clean_spec(_extract_json(_clean_model_text(content)))
             if spec:
-                log("ai ok via", prov, "sections:", len(spec["sections"]))
+                log("ai ok via", label, "sections:", len(spec["sections"]))
                 return spec
-            log("ai empty/invalid via", prov)
+            log("ai empty/invalid via", label)
         except Exception as e:
-            log("ai failed via", prov, repr(e)[:200])
+            log("ai failed via", label, repr(e)[:160])
+    try:
+        out = _post_json(POLL_URL, {"model": "openai",
+                                    "messages": [{"role": "system", "content": AI_SYSTEM},
+                                                 {"role": "user", "content": request_text[:1500]}]})
+        content = (out.get("choices") or [{}])[0].get("message", {}).get("content") or ""
+        spec = clean_spec(_extract_json(_clean_model_text(content)))
+        if spec:
+            log("ai ok via pollinations sections:", len(spec["sections"]))
+            return spec
+        log("ai empty/invalid via pollinations")
+    except Exception as e:
+        log("ai failed via pollinations", repr(e)[:160])
     return None
 
 

@@ -1,0 +1,1096 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+بوت بناء التطبيقات (App Factory Bot)
+=====================================
+بوت تليجرام يبني تطبيقات أندرويد (APK) من طلب المستخدم، مجانا بالكامل:
+- كل مستخدم يطلب تطبيق، البوت يبني الـ APK ويرجعه له في الشات.
+- مفيش سيرفر مدفوع: البوت نفسه بيشتغل من GitHub Actions كل 5 دقايق (--once)
+  أو على أي استضافة مجانية بشكل مستمر (بدون --once).
+
+التشغيل:
+    python3 app_factory_bot.py                 # وضع مستمر (long polling)
+    python3 app_factory_bot.py --once          # دورة واحدة وينتهي (لوضعه على GitHub Actions)
+    python3 app_factory_bot.py --build spec.json outdir   # بناء APK من ملف وصف فقط
+
+المتطلبات: بايثون 3.8+ بس (مكتبة قياسية). للبناء لازم Android SDK (build-tools + platform)
+و Java (JDK) متسطبين، وبيتم تحديدهم من ANDROID_SDK_ROOT.
+"""
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import zipfile
+import zlib
+from xml.sax.saxutils import escape
+
+# =====================================================================
+# 1) الإعدادات - عدل من هنا فقط
+# =====================================================================
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "ضع-توكن-البوت-هنا")
+OWNER_ID = int(os.environ.get("OWNER_ID", "0"))       # ايدي حسابك في تليجرام (صاحب البوت)
+BOT_USERNAME = os.environ.get("BOT_USERNAME", "")      # اختياري، بدون @
+
+DAILY_LIMIT = 3              # أقصى عدد تطبيقات لكل مستخدم في اليوم
+MAX_SECTIONS = 20            # أقصى عدد أقسام في التطبيق
+MAX_SECTION_CHARS = 1200     # أقصى طول لنص القسم
+MAX_APK_MB = 45              # حد تليجرام لرفع الملفات من البوت
+
+STATE_FILE = os.environ.get("STATE_FILE", "appfactory_state.json")
+# مفتاح التوقيع: لازم يفضل ثابت عشان التحديثات تركب فوق النسخ القديمة
+KEYSTORE_PATH = os.environ.get("KEYSTORE_PATH", os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "appfactory.jks"))
+WORK_ROOT = os.environ.get("WORK_ROOT", os.path.join(tempfile.gettempdir(), "appfactory_work"))
+TELEGRAM_API = os.environ.get("TELEGRAM_API_BASE", "https://api.telegram.org").rstrip("/")
+POLL_TIMEOUT = int(os.environ.get("POLL_TIMEOUT", "50"))   # ثواني (وضع --once بيستخدم 0)
+
+DEFAULT_COLOR = "#1F6F54"
+# --- الذكاء الاصطناعي (مجاني): Groq بمفتاح مجاني، وبديل بدون مفتاح خالص ---
+AI_ENABLED = os.environ.get("AI_ENABLED", "1") not in ("0", "false", "off")
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+POLL_URL = "https://text.pollinations.ai/openai"
+STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+STT_MODEL = os.environ.get("STT_MODEL", "whisper-large-v3-turbo")
+MAX_VOICE_SECONDS = int(os.environ.get("MAX_VOICE_SECONDS", "180"))
+USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+
+COLORS = {"أخضر": "#1F6F54", "ازرق": "#1B4F8A", "أزرق": "#1B4F8A", "بنفسجي": "#5B3A8A",
+          "احمر": "#A32B2B", "أحمر": "#A32B2B", "برتقالي": "#B4631B", "اسود": "#222222",
+          "أسود": "#222222", "بني": "#6B4A2B", "تركواز": "#0E7C7B"}
+
+# =====================================================================
+# 2) أدوات مساعدة
+# =====================================================================
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def run(cmd, cwd=None):
+    p = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    out = p.stdout.decode("utf-8", "replace")
+    if p.returncode != 0:
+        raise RuntimeError("فشل الأمر (%s): %s\n%s" % (p.returncode, " ".join(cmd), out[-3000:]))
+    return out
+
+
+def find_toolchain():
+    sdk = os.environ.get("ANDROID_SDK_ROOT") or os.environ.get("ANDROID_HOME") or ""
+    bt = plat = None
+    if sdk and os.path.isdir(sdk):
+        bdir = os.path.join(sdk, "build-tools")
+        if os.path.isdir(bdir) and sorted(os.listdir(bdir)):
+            bt = os.path.join(bdir, sorted(os.listdir(bdir))[-1])
+        pdir = os.path.join(sdk, "platforms")
+        if os.path.isdir(pdir) and sorted(os.listdir(pdir)):
+            plat = os.path.join(pdir, sorted(os.listdir(pdir))[-1], "android.jar")
+    if not bt or not plat:
+        raise RuntimeError("Android SDK مش موجود. ظبط ANDROID_SDK_ROOT (build-tools + platforms).")
+    return bt, plat
+
+
+def _hex_rgb(h):
+    h = (h or DEFAULT_COLOR).strip().lstrip("#")
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    if len(h) != 6 or re.search(r"[^0-9a-fA-F]", h):
+        h = DEFAULT_COLOR.lstrip("#")
+    return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+
+def _png_bytes(w, h, pixel_fn):
+    raw = bytearray()
+    for y in range(h):
+        raw.append(0)
+        for x in range(w):
+            r, g, b, a = pixel_fn(x, y)
+            raw += bytes((r, g, b, a))
+
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+            + chunk(b"IEND", b""))
+
+
+def write_icon(path, color):
+    r, g, b = _hex_rgb(color)
+    size = 192
+    cx = cy = size / 2.0
+    radius = size * 0.30
+    corner = 28
+
+    def in_rounded(x, y):
+        pts = [(corner, corner), (size - corner, corner), (corner, size - corner), (size - corner, size - corner)]
+        for (ox, oy) in pts:
+            if (x < corner and ox == corner) or (x > size - corner and ox == size - corner):
+                if (y < corner and oy == corner) or (y > size - corner and oy == size - corner):
+                    if ((x - ox) ** 2 + (y - oy) ** 2) ** 0.5 > corner:
+                        return False
+        return True
+
+    def px(x, y):
+        d = ((x - cx) ** 2 + (y - cy) ** 2) ** 0.5
+        if d < radius:
+            return (255, 255, 255, 255)
+        if not in_rounded(x, y):
+            return (0, 0, 0, 0)
+        return (r, g, b, 255)
+
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(_png_bytes(size, size, px))
+
+
+# =====================================================================
+# 3) مولّد مشروع الأندرويد
+# =====================================================================
+
+MANIFEST = """<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="{pkg}"
+    android:versionCode="{code}"
+    android:versionName="{ver}">
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="34" />
+{perm}
+    <application
+        android:label="@string/app_name"
+        android:icon="@mipmap/ic_launcher"
+        android:theme="@style/AppTheme"
+        android:allowBackup="true"
+        android:supportsRtl="true">
+        <activity android:name=".MainActivity" android:exported="true" android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+"""
+
+STYLES = """<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="AppTheme" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:colorPrimary">@color/primary</item>
+        <item name="android:colorPrimaryDark">@color/primary_dark</item>
+        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:windowBackground">#FFFDF8</item>
+    </style>
+</resources>
+"""
+
+MAIN_JAVA = r"""package {pkg};
+
+import android.app.Activity;
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Bundle;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+public class MainActivity extends Activity {{
+
+    private int dp(int v) {{
+        return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+    }}
+
+    private LinearLayout.LayoutParams wrap() {{
+        return new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+    }}
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {{
+        super.onCreate(savedInstanceState);
+        try {{
+            buildUi();
+        }} catch (Throwable t) {{
+            TextView tv = new TextView(this);
+            tv.setText(getString(R.string.app_name));
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+            tv.setPadding(dp(24), dp(24), dp(24), dp(24));
+            setContentView(tv);
+        }}
+    }}
+
+    private void buildUi() {{
+        int primary = getResources().getColor(R.color.primary);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setBackgroundColor(Color.parseColor("#FFFDF8"));
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setLayoutDirection({direction});
+        int pad = dp(16);
+        root.setPadding(pad, pad, pad, pad);
+        scroll.addView(root, wrap());
+
+        TextView header = new TextView(this);
+        header.setText(getString(R.string.app_name));
+        header.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
+        header.setTextColor(Color.WHITE);
+        header.setGravity(Gravity.CENTER);
+        header.setPadding(pad, dp(22), pad, dp(22));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(primary);
+        bg.setCornerRadius(dp(18));
+        header.setBackground(bg);
+        header.setFocusable(true);
+        header.setContentDescription(getString(R.string.app_name));
+        root.addView(header, wrap());
+
+        String[] titles = getResources().getStringArray(R.array.section_titles);
+        String[] bodies = getResources().getStringArray(R.array.section_bodies);
+        for (int i = 0; i < titles.length; i++) {{
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setPadding(dp(16), dp(14), dp(16), dp(16));
+            GradientDrawable cardBg = new GradientDrawable();
+            cardBg.setColor(Color.WHITE);
+            cardBg.setCornerRadius(dp(14));
+            cardBg.setStroke(dp(1), Color.parseColor("#E6E0D4"));
+            card.setBackground(cardBg);
+            card.setFocusable(true);
+            card.setContentDescription(titles[i] + ". " + bodies[i]);
+
+            TextView t = new TextView(this);
+            t.setText(titles[i]);
+            t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+            t.setTextColor(primary);
+            t.setPadding(0, 0, 0, dp(8));
+            card.addView(t, wrap());
+
+            TextView body = new TextView(this);
+            body.setText(bodies[i]);
+            body.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+            body.setTextColor(Color.parseColor("#2B2B2B"));
+            body.setLineSpacing(dp(4), 1f);
+            card.addView(body, wrap());
+
+            LinearLayout.LayoutParams lp = wrap();
+            lp.topMargin = dp(12);
+            root.addView(card, lp);
+        }}
+
+        TextView footer = new TextView(this);
+        footer.setText(getString(R.string.about));
+        footer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        footer.setTextColor(Color.parseColor("#6B6B6B"));
+        footer.setGravity(Gravity.CENTER);
+        footer.setPadding(pad, dp(22), pad, dp(8));
+        LinearLayout.LayoutParams fp = wrap();
+        fp.topMargin = dp(10);
+        root.addView(footer, fp);
+
+        setContentView(scroll);
+    }}
+}}
+"""
+
+
+
+WEB_JAVA = r"""package {pkg};
+
+import android.app.Activity;
+import android.graphics.Color;
+import android.os.Bundle;
+import android.view.KeyEvent;
+import android.view.ViewGroup;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
+
+public class MainActivity extends Activity {{
+
+    private WebView web;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {{
+        super.onCreate(savedInstanceState);
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.WHITE);
+
+        web = new WebView(this);
+        web.setContentDescription(getString(R.string.app_name));
+        WebSettings st = web.getSettings();
+        st.setJavaScriptEnabled(true);
+        st.setDomStorageEnabled(true);
+        st.setLoadWithOverviewMode(true);
+        st.setUseWideViewPort(true);
+        web.setWebViewClient(new WebViewClient());
+        web.loadUrl(getString(R.string.start_url));
+
+        root.addView(web, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        setContentView(root);
+    }}
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {{
+        if (keyCode == KeyEvent.KEYCODE_BACK && web != null && web.canGoBack()) {{
+            web.goBack();
+            return true;
+        }}
+        return super.onKeyDown(keyCode, event);
+    }}
+}}
+"""
+
+def safe_package(spec, chat_id):
+    raw = (spec.get("package") or "").strip().lower()
+    if re.fullmatch(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){2,}", raw):
+        return raw
+    slug = re.sub(r"[^a-z0-9]+", "", (spec.get("app_name") or "").lower())[:10]
+    if not slug:
+        slug = "app" + hashlib.sha1((spec.get("app_name") or "").encode("utf-8")).hexdigest()[:5]
+    return "com.appfactory.u%s.%s" % (str(chat_id).replace("-", "")[-6:], slug)
+
+
+def generate_project(spec, workdir, chat_id=0):
+    pkg = safe_package(spec, chat_id)
+    name = (spec.get("app_name") or "تطبيقي").strip()[:60]
+    sections = spec.get("sections") or []
+    if not sections:
+        sections = [{"title": name, "body": spec.get("description") or "تطبيق جديد."}]
+    sections = sections[:MAX_SECTIONS]
+    ver = str(spec.get("version") or "1.0")
+    color = spec.get("color") or DEFAULT_COLOR
+    r, g, b = _hex_rgb(color)
+    dark = "#%02X%02X%02X" % (max(r - 30, 0), max(g - 30, 0), max(b - 30, 0))
+    rtl = (spec.get("language") or "ar") == "ar"
+
+    proj = os.path.join(workdir, "proj")
+    if os.path.isdir(proj):
+        shutil.rmtree(proj)
+    res = os.path.join(proj, "res")
+    src = os.path.join(proj, "src", *pkg.split("."))
+    os.makedirs(os.path.join(res, "values"))
+    os.makedirs(os.path.join(res, "mipmap-xxhdpi"))
+    os.makedirs(src)
+
+    is_web = (spec.get("type") or "content") == "web"
+    perm = '    <uses-permission android:name="android.permission.INTERNET" />' if is_web else ""
+    with open(os.path.join(proj, "AndroidManifest.xml"), "w", encoding="utf-8") as f:
+        f.write(MANIFEST.format(pkg=pkg, ver=escape(ver), code=1, perm=perm))
+    with open(os.path.join(res, "values", "styles.xml"), "w", encoding="utf-8") as f:
+        f.write(STYLES)
+    with open(os.path.join(res, "values", "colors.xml"), "w", encoding="utf-8") as f:
+        f.write('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n'
+                '    <color name="primary">%s</color>\n'
+                '    <color name="primary_dark">%s</color>\n'
+                '    <color name="accent">%s</color>\n</resources>\n' % (color, dark, color))
+
+    titles = "".join("        <item>%s</item>\n" % escape(s.get("title", "")) for s in sections)
+    bodies = "".join("        <item>%s</item>\n" % escape(s.get("body", "")) for s in sections)
+    about = spec.get("about") or "تم إنشاء هذا التطبيق تلقائيا."
+    with open(os.path.join(res, "values", "strings.xml"), "w", encoding="utf-8") as f:
+        f.write('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n'
+                '    <string name="app_name">%s</string>\n'
+                '    <string name="about">%s</string>\n'
+                '    <string name="start_url">%s</string>\n'
+                '    <string-array name="section_titles">\n%s    </string-array>\n'
+                '    <string-array name="section_bodies">\n%s    </string-array>\n'
+                '</resources>\n' % (escape(name), escape(about),
+                                     escape(spec.get("url") or "https://example.com"), titles, bodies))
+
+    write_icon(os.path.join(res, "mipmap-xxhdpi", "ic_launcher.png"), color)
+    with open(os.path.join(src, "MainActivity.java"), "w", encoding="utf-8") as f:
+        if is_web:
+            f.write(WEB_JAVA.format(pkg=pkg))
+        else:
+            f.write(MAIN_JAVA.format(pkg=pkg,
+                                     direction="View.LAYOUT_DIRECTION_RTL" if rtl else "View.LAYOUT_DIRECTION_LTR"))
+    return proj, pkg
+
+
+def build_apk(spec, workdir, chat_id=0, keystore=None):
+    bt, android_jar = find_toolchain()
+    proj, pkg = generate_project(spec, workdir, chat_id)
+    out = os.path.join(workdir, "out")
+    os.makedirs(out, exist_ok=True)
+
+    res_zip = os.path.join(out, "res.zip")
+    run([os.path.join(bt, "aapt2"), "compile", "--dir", os.path.join(proj, "res"), "-o", res_zip])
+
+    base_apk = os.path.join(out, "base.apk")
+    gen = os.path.join(out, "gen")
+    os.makedirs(gen, exist_ok=True)
+    run([os.path.join(bt, "aapt2"), "link", "-o", base_apk, "-I", android_jar,
+         "--manifest", os.path.join(proj, "AndroidManifest.xml"), "-R", res_zip, "--java", gen,
+         "--min-sdk-version", "21", "--target-sdk-version", "34",
+         "--version-code", "1", "--version-name", str(spec.get("version") or "1.0"),
+         "--auto-add-overlay"])
+
+    classes_dir = os.path.join(out, "classes")
+    os.makedirs(classes_dir, exist_ok=True)
+    java_files = [os.path.join(gen, *pkg.split("."), "R.java")]
+    for root, _d, files in os.walk(os.path.join(proj, "src")):
+        for fn in files:
+            if fn.endswith(".java"):
+                java_files.append(os.path.join(root, fn))
+    run(["javac", "-source", "8", "-target", "8", "-nowarn",
+         "-bootclasspath", android_jar, "-d", classes_dir] + java_files)
+
+    dex_dir = os.path.join(out, "dex")
+    os.makedirs(dex_dir, exist_ok=True)
+    class_files = [os.path.join(r, f) for r, _d, fs in os.walk(classes_dir) for f in fs if f.endswith(".class")]
+    run([os.path.join(bt, "d8"), "--lib", android_jar, "--min-api", "21", "--output", dex_dir] + class_files)
+
+    unsigned = os.path.join(out, "unsigned.apk")
+    with zipfile.ZipFile(base_apk) as zin, zipfile.ZipFile(unsigned, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            zout.writestr(item, zin.read(item.filename))
+        zout.write(os.path.join(dex_dir, "classes.dex"), "classes.dex")
+
+    aligned = os.path.join(out, "aligned.apk")
+    run([os.path.join(bt, "zipalign"), "-f", "-p", "4", unsigned, aligned])
+
+    if not keystore:
+        keystore = os.path.join(os.path.dirname(os.path.abspath(__file__)), "appfactory.jks")
+        if not os.path.exists(keystore):
+            run(["keytool", "-genkeypair", "-keystore", keystore, "-alias", "appfactory",
+                 "-storepass", "appfactory", "-keypass", "appfactory", "-keyalg", "RSA",
+                 "-keysize", "2048", "-validity", "10000",
+                 "-dname", "CN=App Factory, O=App Factory, C=EG"])
+
+    final = os.path.join(out, "app.apk")
+    run([os.path.join(bt, "apksigner"), "sign", "--ks", keystore,
+         "--ks-pass", "pass:appfactory", "--key-pass", "pass:appfactory", "--out", final, aligned])
+    run([os.path.join(bt, "apksigner"), "verify", final])
+    return final, pkg
+
+
+# =====================================================================
+# 4) تليجرام
+# =====================================================================
+
+def api(method, payload=None, timeout=60):
+    url = "%s/bot%s/%s" % (TELEGRAM_API, BOT_TOKEN, method)
+    data = None
+    headers = {}
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "replace")
+        log("HTTP", method, e.code, body[:400])
+        return {"ok": False, "description": body}
+    except Exception as e:  # noqa
+        log("ERR", method, repr(e))
+        return {"ok": False, "description": str(e)}
+
+
+def api_multipart(method, fields, file_field, file_path, timeout=180):
+    boundary = "----af" + uuid.uuid4().hex
+    body = bytearray()
+    for k, v in fields.items():
+        body += ("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n"
+                 % (boundary, k, v)).encode("utf-8")
+    fname = os.path.basename(file_path)
+    body += ("--%s\r\nContent-Disposition: form-data; name=\"%s\"; filename=\"%s\"\r\n"
+             "Content-Type: application/vnd.android.package-archive\r\n\r\n"
+             % (boundary, file_field, fname)).encode("utf-8")
+    with open(file_path, "rb") as f:
+        body += f.read()
+    body += ("\r\n--%s--\r\n" % boundary).encode("utf-8")
+    url = "%s/bot%s/%s" % (TELEGRAM_API, BOT_TOKEN, method)
+    req = urllib.request.Request(url, data=bytes(body),
+                                 headers={"Content-Type": "multipart/form-data; boundary=%s" % boundary})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        body_txt = e.read().decode("utf-8", "replace")
+        log("HTTP", method, e.code, body_txt[:400])
+        return {"ok": False, "description": body_txt}
+    except Exception as e:  # noqa
+        log("ERR", method, repr(e))
+        return {"ok": False, "description": str(e)}
+
+
+def send(chat_id, text, keyboard=None):
+    payload = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
+    if keyboard:
+        payload["reply_markup"] = {"inline_keyboard": keyboard}
+    return api("sendMessage", payload)
+
+
+def send_doc(chat_id, path, caption):
+    return api_multipart("sendDocument", {"chat_id": str(chat_id), "caption": caption},
+                         "document", path)
+
+
+def answer_cb(cb_id, text=""):
+    return api("answerCallbackQuery", {"callback_query_id": cb_id, "text": text[:190]})
+
+
+def kb(rows):
+    return rows
+
+
+# =====================================================================
+# 4b) الذكاء الاصطناعي: وصف حر -> مواصفات تطبيق
+# =====================================================================
+
+AI_SYSTEM = (
+    "أنت تبني تطبيقات أندرويد بسيطة من وصف المستخدم بالعربي.\n"
+    "أرجع JSON فقط بدون أي شرح وبدون علامات كود، بالشكل:\n"
+    '{"app_name": "...", "sections": [{"title": "...", "body": "..."}]}\n'
+    "قواعد:\n"
+    "- app_name قصير وواضح، حتى 40 حرف.\n"
+    "- من 3 لـ 10 أقسام، وكل body من 150 لـ 600 حرف.\n"
+    "- عربي فصيح مبسط، بدون إيموجي.\n"
+    "- ممنوع تأليف آيات قرآنية أو أحاديث أو نسبتها للنبي. استخدم نصوصا مشهورة موثوقة فقط،"
+    " ولو مش متأكد اكتب محتوى عام.\n"
+    "- المحتوى يخدم طلب المستخدم مباشرة."
+)
+
+
+def _post_json(url, payload, headers=None, timeout=70):
+    h = {"Content-Type": "application/json", "User-Agent": USER_AGENT, "Accept": "application/json"}
+    if headers:
+        h.update(headers)
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=h)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def _extract_json(text):
+    if not text:
+        return None
+    t = text.strip()
+    if t.startswith("```"):
+        t = t.strip("`")
+        if t.lower().startswith("json"):
+            t = t[4:]
+    i, j = t.find("{"), t.rfind("}")
+    if i < 0 or j <= i:
+        return None
+    try:
+        return json.loads(t[i:j + 1])
+    except Exception:
+        return None
+
+
+def clean_spec(obj):
+    if not isinstance(obj, dict):
+        return None
+    name = str(obj.get("app_name") or "").strip()[:60]
+    secs = []
+    for s in (obj.get("sections") or [])[:MAX_SECTIONS]:
+        if not isinstance(s, dict):
+            continue
+        t = str(s.get("title") or "").strip()[:60]
+        b = str(s.get("body") or "").strip()[:MAX_SECTION_CHARS]
+        if t and b:
+            secs.append({"title": t, "body": b})
+    if not name or not secs:
+        return None
+    return {"app_name": name, "sections": secs}
+
+
+def tg_download(file_id):
+    """ينزّل ملف من تليجرام ويرجع البايتات (حد 20 ميجا)."""
+    r = api("getFile", {"file_id": file_id})
+    fp = (r.get("result") or {}).get("file_path")
+    if not fp:
+        log("getFile failed", str(r)[:200])
+        return None
+    url = "%s/file/bot%s/%s" % (TELEGRAM_API, BOT_TOKEN, fp)
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            return resp.read()
+    except Exception as e:
+        log("download failed", repr(e)[:200])
+        return None
+
+
+def transcribe_audio(data, ext="ogg"):
+    """تحويل الصوت لنص عبر Whisper المجاني على Groq."""
+    if not GROQ_API_KEY or not data:
+        return None
+    boundary = "----stt" + uuid.uuid4().hex
+    body = bytearray()
+    for k, v in (("model", STT_MODEL), ("language", "ar"), ("response_format", "json"),
+                 ("temperature", "0")):
+        body += ("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n"
+                 % (boundary, k, v)).encode()
+    body += ("--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.%s\"\r\n"
+             "Content-Type: audio/ogg\r\n\r\n" % (boundary, ext)).encode()
+    body += data
+    body += ("\r\n--%s--\r\n" % boundary).encode()
+    req = urllib.request.Request(STT_URL, data=bytes(body), headers={
+        "Authorization": "Bearer " + GROQ_API_KEY,
+        "Content-Type": "multipart/form-data; boundary=%s" % boundary,
+        "User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            out = json.loads(r.read().decode("utf-8"))
+        text = (out.get("text") or "").strip()
+        log("stt ok, chars:", len(text))
+        return text or None
+    except Exception as e:
+        log("stt failed", repr(e)[:200])
+        return None
+
+
+def ai_spec(request_text):
+    """يولّد مواصفات التطبيق من وصف حر. بيرجع None لو فشل."""
+    if not AI_ENABLED:
+        return None
+    msgs = [{"role": "system", "content": AI_SYSTEM},
+            {"role": "user", "content": request_text[:1500]}]
+    providers = []
+    if GROQ_API_KEY:
+        providers.append("groq")
+    providers.append("pollinations")
+    for prov in providers:
+        try:
+            if prov == "groq":
+                out = _post_json(GROQ_URL, {"model": GROQ_MODEL, "messages": msgs,
+                                            "max_tokens": 3000, "temperature": 0.5},
+                                 {"Authorization": "Bearer " + GROQ_API_KEY})
+            else:
+                out = _post_json(POLL_URL, {"model": "openai", "messages": msgs, "max_tokens": 3000})
+            content = (out.get("choices") or [{}])[0].get("message", {}).get("content") or ""
+            spec = clean_spec(_extract_json(content))
+            if spec:
+                log("ai ok via", prov, "sections:", len(spec["sections"]))
+                return spec
+            log("ai empty/invalid via", prov)
+        except Exception as e:
+            log("ai failed via", prov, repr(e)[:200])
+    return None
+
+
+# =====================================================================
+# 5) الحالة
+# =====================================================================
+
+def load_state():
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            log("state corrupted, starting fresh")
+    return {"offset": 0, "users": {}, "builds": {}, "counter": 0}
+
+
+def save_state(state):
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, STATE_FILE)
+
+
+def today():
+    return time.strftime("%Y-%m-%d")
+
+
+def user(state, chat_id):
+    u = state["users"].setdefault(str(chat_id), {})
+    u.setdefault("stage", "idle")
+    u.setdefault("draft", {})
+    u.setdefault("quota", {"day": today(), "count": 0})
+    u.setdefault("apps", [])
+    if u["quota"].get("day") != today():
+        u["quota"] = {"day": today(), "count": 0}
+    return u
+
+
+# =====================================================================
+# 6) نصوص البوت
+# =====================================================================
+
+HELP = (
+    "أنا بوت بناء التطبيقات.\n"
+    "ابعت طلبك بكلامك العادي (مثال: عايز تطبيق عن أذكار الصباح والمساء)،"
+    " وأنا أجهز المحتوى وأبنيلك ملف APK جاهز للتركيب.\n"
+    "أو ابعت رابط موقع وأعملك تطبيق ليه.\n"
+    "وتقدر تبعت طلبك رسالة صوتية وأنا أسمعها وأبنيها.\n\n"
+    "الأوامر:\n"
+    "/new تطبيق جديد\n"
+    "/myapps تطبيقاتي\n"
+    "/cancel إلغاء\n"
+    "/help مساعدة\n\n"
+    "الحد اليومي: %d تطبيقات." % DAILY_LIMIT
+)
+
+WELCOME = (
+    "أهلا بيك في بوت بناء التطبيقات 👋\n"
+    "ابعت /new وابدأ أول تطبيق ليك."
+)
+
+
+def start_new(chat_id, u):
+    u["stage"] = "ask_name"
+    u["draft"] = {}
+    send(chat_id, "اكتب اسم التطبيق اللي عايزه (مثال: أذكار الصباح والمساء).")
+
+
+def ask_content(chat_id, u):
+    u["stage"] = "ask_content"
+    send(chat_id,
+         "تمام. ابعت محتوى التطبيق، كل قسم في سطر بالشكل ده:\n\n"
+         "العنوان | النص\n\n"
+         "مثال:\n"
+         "أذكار الصباح | أصبحنا وأصبح الملك لله...\n"
+         "أذكار المساء | أمسينا وأمسى الملك لله...\n\n"
+         "لحد %d قسم.\n\n"
+         "أو لو عايز تطبيق لموقعك، ابعت رابط الموقع لوحده (يبدأ بـ https://)." % MAX_SECTIONS)
+
+
+def parse_sections(text):
+    out = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if "|" in line:
+            title, body = line.split("|", 1)
+        else:
+            parts = line.split()
+            title = " ".join(parts[:4])
+            body = line
+        title = title.strip()[:60] or "قسم"
+        body = body.strip()[:MAX_SECTION_CHARS]
+        if body:
+            out.append({"title": title, "body": body})
+    return out[:MAX_SECTIONS]
+
+
+def confirm_screen(chat_id, u):
+    d = u["draft"]
+    secs = d.get("sections") or []
+    lines = ["الاسم: %s" % d.get("app_name", "")]
+    if d.get("type") == "web":
+        lines.append("النوع: تطبيق لموقع")
+        lines.append("الرابط: %s" % d.get("url", ""))
+    else:
+        lines.append("النوع: تطبيق محتوى")
+        lines.append("عدد الأقسام: %d" % len(secs))
+        for s in secs[:5]:
+            lines.append("• %s" % s["title"])
+        if len(secs) > 5:
+            lines.append("• ...")
+    lines.append("")
+    if d.get("ai"):
+        lines.append("المحتوى ده مولّد بالذكاء الاصطناعي، راجعه قبل النشر.")
+    lines.append("أبني التطبيق؟")
+    rows = [[{"text": "ابنِ التطبيق ✅", "callback_data": "build"},
+             {"text": "الغاء", "callback_data": "cancel"}]]
+    if d.get("ai"):
+        rows.append([{"text": "اكتب المحتوى بنفسي", "callback_data": "manual"}])
+    send(chat_id, "\n".join(lines), kb(rows))
+
+
+def quota_left(u):
+    return max(0, DAILY_LIMIT - u["quota"]["count"])
+
+
+# =====================================================================
+# 7) البناء والإرسال
+# =====================================================================
+
+def do_build(state, chat_id, u):
+    d = u["draft"]
+    spec = {
+        "app_name": d.get("app_name", "تطبيقي"),
+        "color": d.get("color", DEFAULT_COLOR),
+        "language": "ar",
+        "version": "1.0",
+        "type": d.get("type", "content"),
+        "url": d.get("url", ""),
+        "about": "تم بناء التطبيق بواسطة بوت بناء التطبيقات.",
+        "sections": d.get("sections", []),
+    }
+    state["counter"] = state.get("counter", 0) + 1
+    build_id = "b%04d" % state["counter"]
+    work = os.path.join(WORK_ROOT, build_id)
+    os.makedirs(work, exist_ok=True)
+
+    send(chat_id, "جاري بناء التطبيق ⏳ عادة بياخد من دقيقة لتلاتة.")
+    t0 = time.time()
+    try:
+        apk, pkg = build_apk(spec, work, chat_id=chat_id, keystore=KEYSTORE_PATH)
+    except Exception as e:
+        log("build failed", traceback.format_exc())
+        send(chat_id, "حصل خطأ أثناء البناء:\n%s" % str(e)[:300])
+        u["stage"] = "idle"
+        u["draft"] = {}
+        return
+
+    size_mb = os.path.getsize(apk) / (1024.0 * 1024.0)
+    if size_mb > MAX_APK_MB:
+        send(chat_id, "التطبيق كبر عن حد تليجرام (%d ميجا)." % MAX_APK_MB)
+        u["stage"] = "idle"
+        u["draft"] = {}
+        return
+
+    fname = "%s-%s.apk" % (re.sub(r"[^A-Za-z0-9_-]+", "-", pkg.split(".")[-1]) or "app", build_id)
+    named = os.path.join(work, fname)
+    shutil.copyfile(apk, named)
+    apk = named
+    caption = (
+        "تطبيقك جاهز ✅\n"
+        "الاسم: %s\n"
+        "الحزمة: %s\n"
+        "الحجم: %.2f ميجا\n\n"
+        "نزّل الملف وثبته. لو ظهر تحذير من بلاي بروتكت، اختار \"تثبيت على أي حال\"."
+        % (spec["app_name"], pkg, size_mb)
+    )
+    res = send_doc(chat_id, apk, caption)
+    ok = bool(res.get("ok"))
+    log("build %s %s pkg=%s size=%.2fMB sent=%s dt=%.1fs"
+        % (build_id, "OK" if ok else "SEND-FAIL", pkg, size_mb, ok, time.time() - t0))
+
+    if ok:
+        u["quota"]["count"] += 1
+        u["apps"].append({"id": build_id, "name": spec["app_name"], "pkg": pkg,
+                          "at": int(time.time()), "size": round(size_mb, 2)})
+        state.setdefault("builds", {})[build_id] = {"chat": chat_id, "pkg": pkg,
+                                                    "name": spec["app_name"], "ok": True}
+    else:
+        send(chat_id, "بنيت التطبيق بس الإرسال فشل. جرب تاني بعد شوية.")
+    u["stage"] = "idle"
+    u["draft"] = {}
+    shutil.rmtree(work, ignore_errors=True)
+
+
+# =====================================================================
+# 8) معالجة التحديثات
+# =====================================================================
+
+def handle_update(state, update):
+    if "callback_query" in update:
+        cb = update["callback_query"]
+        chat_id = cb["message"]["chat"]["id"]
+        u = user(state, chat_id)
+        answer_cb(cb["id"])
+        data = cb.get("data", "")
+        if data == "new":
+            start_new(chat_id, u)
+        elif data == "build":
+            if u["stage"] != "confirm":
+                send(chat_id, "مفيش طلب جاهز. ابعت /new.")
+            elif quota_left(u) <= 0:
+                send(chat_id, "وصلت للحد اليومي (%d تطبيقات). جرب بكرة." % DAILY_LIMIT)
+                u["stage"] = "idle"
+            else:
+                u["stage"] = "building"
+                do_build(state, chat_id, u)
+        elif data == "manual":
+            u["stage"] = "ask_content"
+            ask_content(chat_id, u)
+        elif data == "cancel":
+            u["stage"] = "idle"
+            u["draft"] = {}
+            send(chat_id, "تم الإلغاء. ابعت /new لو حبيت تبدأ من جديد.")
+        return
+
+    msg = update.get("message") or update.get("edited_message")
+    if not msg:
+        return
+    chat = msg.get("chat", {})
+    chat_id = chat.get("id")
+    text = (msg.get("text") or "").strip()
+    if not chat_id:
+        return
+    u = user(state, chat_id)
+    name = msg.get("from", {}).get("first_name", "")
+
+    voice = msg.get("voice") or msg.get("audio") or msg.get("video_note")
+    if voice:
+        dur = int(voice.get("duration") or 0)
+        if dur > MAX_VOICE_SECONDS:
+            send(chat_id, "الرسالة طويلة (%d ثانية). خليها أقل من %d ثانية."
+                 % (dur, MAX_VOICE_SECONDS))
+            return
+        send(chat_id, "بسمع الرسالة... ⏳")
+        data = tg_download(voice.get("file_id"))
+        transcript = transcribe_audio(data) if data else None
+        if not transcript:
+            send(chat_id, "مقدرتش أسمع الرسالة الصوتية. ابعت طلبك كتابة وأنا أكمّل.")
+            return
+        send(chat_id, "سمعتك: %s" % transcript[:500])
+        text = transcript
+
+    if text.startswith("/start"):
+        u["stage"] = "idle"
+        send(chat_id, WELCOME, kb([[{"text": "تطبيق جديد", "callback_data": "new"}]]))
+        return
+    if text.startswith("/help"):
+        send(chat_id, HELP)
+        return
+    if text.startswith("/new"):
+        start_new(chat_id, u)
+        return
+    if text.startswith("/cancel"):
+        u["stage"] = "idle"
+        u["draft"] = {}
+        send(chat_id, "تم الإلغاء.")
+        return
+    if text.startswith("/myapps"):
+        apps = u.get("apps") or []
+        if not apps:
+            send(chat_id, "لسه مفيش تطبيقات. ابعت /new.")
+        else:
+            send(chat_id, "تطبيقاتك:\n" + "\n".join("• %s (%s)" % (a["name"], a["id"]) for a in apps[-10:]))
+        return
+    if text.startswith("/status"):
+        if chat_id != OWNER_ID:
+            send(chat_id, "الأمر ده لصاحب البوت بس.")
+            return
+        total = len(state.get("builds", {}))
+        send(chat_id, "عدد المستخدمين: %d\nعدد التطبيقات المبنية: %d\nالحصة النهاردة: %d/%d"
+             % (len(state["users"]), total, u["quota"]["count"], DAILY_LIMIT))
+        return
+
+    stage = u.get("stage", "idle")
+    if stage == "ask_name":
+        if len(text) < 2:
+            send(chat_id, "الاسم قصير. اكتب اسم أوضح.")
+            return
+        u["draft"]["app_name"] = text[:60]
+        ask_content(chat_id, u)
+        return
+    if stage == "ask_content":
+        if re.match(r"^https?://\S+$", text):
+            u["draft"]["type"] = "web"
+            u["draft"]["url"] = text.strip()
+            u["draft"]["sections"] = []
+            u["stage"] = "confirm"
+            confirm_screen(chat_id, u)
+            return
+        secs = parse_sections(text)
+        if not secs:
+            send(chat_id, "مفهمتش محتوى. ابعت الأقسام بالشكل: العنوان | النص")
+            return
+        u["draft"]["sections"] = secs
+        u["stage"] = "confirm"
+        confirm_screen(chat_id, u)
+        return
+    if stage == "building":
+        send(chat_id, "استنى شوية، التطبيق لسه بيتبني ⏳")
+        return
+
+    # idle / unknown: رسالة عادية = طلب تطبيق بكلامه
+    if len(text) >= 2:
+        if AI_ENABLED:
+            send(chat_id, "بجهز طلبك... ⏳")
+            spec = ai_spec(text)
+            if spec:
+                u["draft"] = {"app_name": spec["app_name"],
+                              "sections": spec["sections"], "ai": True}
+                u["stage"] = "confirm"
+                confirm_screen(chat_id, u)
+                return
+            send(chat_id, "مقدرتش أجهزه أوتوماتيك. نمشي خطوة خطوة.")
+        u["draft"] = {"app_name": text[:60]}
+        u["stage"] = "ask_content"
+        send(chat_id, "تمام، اسم التطبيق: %s" % u["draft"]["app_name"])
+        ask_content(chat_id, u)
+        return
+    send(chat_id, "ابعت /new عشان تبدأ تطبيق جديد، أو /help للمساعدة.")
+
+
+# =====================================================================
+# 9) الحلقة الرئيسية
+# =====================================================================
+
+def poll_once(state, timeout):
+    if not state.get("initialized"):
+        first = api("getUpdates", {"offset": -1, "timeout": 0}, timeout=30)
+        ups = first.get("result") or []
+        if ups:
+            state["offset"] = ups[-1]["update_id"] + 1
+        state["initialized"] = True
+        save_state(state)
+        log("initialized at offset", state["offset"])
+        return 0
+    res = api("getUpdates", {"offset": state.get("offset", 0), "timeout": timeout,
+                             "allowed_updates": ["message", "callback_query"]},
+              timeout=timeout + 20)
+    if not res.get("ok"):
+        log("getUpdates failed:", str(res.get("description"))[:200])
+        return 0
+    ups = res.get("result") or []
+    for up in ups:
+        state["offset"] = up["update_id"] + 1
+        try:
+            handle_update(state, up)
+        except Exception:
+            log("handler error", traceback.format_exc())
+        save_state(state)
+    return len(ups)
+
+
+def main():
+    args = sys.argv[1:]
+    if args and args[0] == "--build":
+        spec_path = args[1]
+        outdir = args[2] if len(args) > 2 else "/tmp/appfactory_build"
+        with open(spec_path, encoding="utf-8") as f:
+            spec = json.load(f)
+        apk, pkg = build_apk(spec, outdir)
+        print("OK", apk, pkg, os.path.getsize(apk))
+        return
+
+    if BOT_TOKEN in ("", "ضع-توكن-البوت-هنا"):
+        print("حط توكن البوت في BOT_TOKEN أو في متغير البيئة BOT_TOKEN")
+        sys.exit(1)
+
+    state = load_state()
+    if "--once" in args:
+        n = poll_once(state, 0)
+        save_state(state)
+        log("once done, updates:", n)
+        return
+
+    log("bot started")
+    while True:
+        try:
+            poll_once(state, POLL_TIMEOUT)
+        except KeyboardInterrupt:
+            break
+        except Exception:
+            log("loop error", traceback.format_exc())
+            time.sleep(5)
+
+
+if __name__ == "__main__":
+    main()

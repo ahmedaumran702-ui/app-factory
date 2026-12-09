@@ -1,5 +1,5 @@
 {
- "offset": 977024369,
+ "offset": 977024370,
  "users": {
   "8988809386": {
    "stage": "idle",
@@ -11,7 +11,7 @@
    "apps": []
   },
   "7784426496": {
-   "stage": "credit",
+   "stage": "confirm",
    "draft": {
     "app_name": "القرآن بصوت عبد الباسط",
     "sections": [
@@ -41,7 +41,8 @@
      }
     ],
     "type": "content",
-    "ai": true
+    "ai": true,
+    "credit": "ما تحطش أسماء"
    },
    "quota": {
     "day": "2026-12-09",

@@ -1560,6 +1560,95 @@ def github_search_reply(text):
     return "\n".join(lines)[:3500]
 
 
+UA_WEB = {"User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                            "(KHTML, like Gecko) Chrome/122.0 Safari/537.36")}
+
+NET_WORDS = ("على النت", "في النت", "على الانترنت", "على الإنترنت", "في الانترنت", "في الإنترنت",
+             "الويب", "الانترنت", "الإنترنت", "جوجل", "google", "web search", "search the web")
+SEARCH_VERBS = ("ابحث", "دور", "هات", "جيب", "لاقي", "اعمل بحث", "عايز بحث",
+                "search", "find", "look up")
+
+
+def looks_like_web_search(text):
+    """بحث ويب حقيقي: فعل بحث صريح + إشارة للنت."""
+    t = (text or "").lower()
+    if looks_like_github_search(text):
+        return False
+    if not any(x in t for x in NET_WORDS):
+        return False
+    return any(v in t for v in SEARCH_VERBS)
+
+
+def _get_text(url, timeout=25):
+    req = urllib.request.Request(url, headers=UA_WEB)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+def _ddg_unwrap(href):
+    if href.startswith("//"):
+        href = "https:" + href
+    m = re.search(r"[?&]uddg=([^&]+)", href)
+    if m:
+        return urllib.parse.unquote(m.group(1))
+    return href
+
+
+def web_search(query, limit=5):
+    """بحث ويب مجاني من غير أي مفتاح: DuckDuckGo HTML، وبعده ويكيبيديا كخطة بديلة."""
+    q = urllib.parse.quote(query)
+    out = []
+    try:
+        h = _get_text("https://html.duckduckgo.com/html/?q=" + q)
+        blocks = re.findall(r'(?is)<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>(.*?)(?=<a[^>]+class="result__a"|\Z)', h)
+        for href, title, rest in blocks:
+            t = re.sub(r"(?s)<.*?>", "", title).strip()
+            sn = re.search(r'(?is)class="result__snippet"[^>]*>(.*?)</a>', rest)
+            snip = re.sub(r"(?s)<.*?>", " ", sn.group(1)).strip() if sn else ""
+            if t:
+                out.append((t, _ddg_unwrap(href), snip))
+            if len(out) >= limit:
+                break
+    except Exception as e:
+        log("web search ddg failed", repr(e)[:140])
+    if not out:
+        try:
+            j = json.loads(_get_text("https://ar.wikipedia.org/w/api.php?action=opensearch&limit=%d&format=json&search=%s"
+                                     % (limit, q)))
+            for t, u in zip(j[1], j[3]):
+                out.append((t, u, "من ويكيبيديا"))
+        except Exception as e:
+            log("web search wiki failed", repr(e)[:140])
+    log("web search", query[:40], "->", len(out))
+    return out
+
+
+def web_search_reply(text):
+    """نتايج بحث الويب في شكل قائمة بلينكات، ومش بيرجع فاضي أبداً."""
+    q = text or ""
+    for v in ("على الانترنت", "على الإنترنت", "في الانترنت", "في الإنترنت", "على النت",
+              "في النت", "على الويب", "على جوجل", "الانترنت", "الإنترنت", "جوجل",
+              "ابحث لي على", "ابحث لي في", "ابحث لي", "ابحث على", "ابحث في", "اعمل بحث عن",
+              "اعمل بحث", "عايز بحث عن", "دور لي على", "دور على", "دور لي", "هات لي", "جيب لي",
+              "لاقي لي", "ابحث", "دور", "هات", "جيب", "لاقي", "search for", "search", "find",
+              "look up", "النت"):
+        q = re.sub(re.escape(v), " ", q, flags=re.I)
+    q = re.sub(r"\b(عن|في|على|لي|من فضلك|لو سمحت|يا|هو|هي)\b", " ", q)
+    q = re.sub(r"\s+", " ", q).strip(" .،:!?-")
+    if len(q) < 2:
+        q = (text or "").strip()[:80]
+    res = web_search(q, 5)
+    if not res:
+        return ("مش قادر أجيب نتايج من النت دلوقتي. تقدر تدور بنفسك على: "
+                "https://duckduckgo.com/?q=%s" % urllib.parse.quote(q))
+    lines = ["نتايج البحث على النت عن: %s" % q, ""]
+    for t, u, snip in res:
+        lines.append("• %s\n%s%s" % (t, u, ("\n" + snip[:120]) if snip else ""))
+    lines.append("")
+    lines.append("قولي لو عايز تفاصيل أكتر عن أي نتيجة.")
+    return "\n".join(lines)[:3500]
+
+
 def looks_like_app(text):
     """تطبيق بس لما المستخدم يطلب تطبيق صريح. أي حاجة تانية تروح للوكيل العام."""
     t = (text or "").lower()
@@ -2219,6 +2308,10 @@ def handle_update(state, update):
         if looks_like_github_search(text):
             send(chat_id, "بدور على GitHub... 🔎")
             send(chat_id, github_search_reply(text))
+            return
+        if looks_like_web_search(text):
+            send(chat_id, "بدور على النت... 🌐")
+            send(chat_id, web_search_reply(text))
             return
         if AI_ENABLED and looks_like_app(text):
             send(chat_id, "بجهز طلبك... ⏳")

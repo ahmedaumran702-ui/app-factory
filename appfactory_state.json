@@ -1,5 +1,5 @@
 {
- "offset": 977024365,
+ "offset": 977024366,
  "users": {
   "8988809386": {
    "stage": "idle",
@@ -11,8 +11,13 @@
    "apps": []
   },
   "7784426496": {
-   "stage": "idle",
-   "draft": {},
+   "stage": "credit",
+   "draft": {
+    "app_name": "سبحة إلكترونية",
+    "sections": [],
+    "type": "counter",
+    "ai": true
+   },
    "quota": {
     "day": "2026-12-09",
     "count": 1

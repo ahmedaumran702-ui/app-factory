@@ -718,16 +718,24 @@ def api(method, payload=None, timeout=60):
         data = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", "replace")
-        log("HTTP", method, e.code, body[:400])
-        return {"ok": False, "description": body}
-    except Exception as e:  # noqa
-        log("ERR", method, repr(e))
-        return {"ok": False, "description": str(e)}
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace")
+            log("HTTP", method, e.code, body[:400])
+            if e.code in (429, 500, 502, 503, 504) and attempt < 2:
+                time.sleep(3 + attempt * 4)
+                continue
+            return {"ok": False, "description": body}
+        except Exception as e:  # noqa
+            log("ERR", method, repr(e))
+            if attempt < 2:
+                time.sleep(3 + attempt * 4)   # الشبكة بتتقفل أحيانا، نجرب تاني
+                continue
+            return {"ok": False, "description": str(e)}
+    return {"ok": False, "description": "network failed"}
 
 
 def api_multipart(method, fields, file_field, file_path, timeout=180):
@@ -744,18 +752,27 @@ def api_multipart(method, fields, file_field, file_path, timeout=180):
         body += f.read()
     body += ("\r\n--%s--\r\n" % boundary).encode("utf-8")
     url = "%s/bot%s/%s" % (TELEGRAM_API, BOT_TOKEN, method)
-    req = urllib.request.Request(url, data=bytes(body),
-                                 headers={"Content-Type": "multipart/form-data; boundary=%s" % boundary})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        body_txt = e.read().decode("utf-8", "replace")
-        log("HTTP", method, e.code, body_txt[:400])
-        return {"ok": False, "description": body_txt}
-    except Exception as e:  # noqa
-        log("ERR", method, repr(e))
-        return {"ok": False, "description": str(e)}
+    raw_body = bytes(body)
+    for attempt in range(3):
+        req = urllib.request.Request(url, data=raw_body,
+                                     headers={"Content-Type": "multipart/form-data; boundary=%s" % boundary})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            body_txt = e.read().decode("utf-8", "replace")
+            log("HTTP", method, e.code, body_txt[:400])
+            if e.code in (429, 500, 502, 503, 504) and attempt < 2:
+                time.sleep(3 + attempt * 4)
+                continue
+            return {"ok": False, "description": body_txt}
+        except Exception as e:  # noqa
+            log("ERR", method, repr(e))
+            if attempt < 2:
+                time.sleep(3 + attempt * 4)   # reset من الشبكة -> نجرب تاني
+                continue
+            return {"ok": False, "description": str(e)}
+    return {"ok": False, "description": "network failed"}
 
 
 # رد بالخاصية الأصلية في تليجرام: كل رد بيكون رد على رسالة المستخدم نفسها
@@ -900,7 +917,7 @@ def tts_ogg(text, voice=None):
             except Exception:
                 pass
             log("tts http error", e.code, detail)
-            if e.code == 429 and attempt < 3:
+            if e.code in (400, 429, 500, 503) and attempt < 3:
                 time.sleep(13)      # الحد المجاني 3 طلبات في الدقيقة
                 continue
             return None

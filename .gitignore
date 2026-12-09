@@ -1,2 +1,4 @@
 appfactory.jks
 *.tmp
+__pycache__/
+*.pyc

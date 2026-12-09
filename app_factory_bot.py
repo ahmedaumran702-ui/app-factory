@@ -793,9 +793,46 @@ def send_voice(chat_id, path, caption=""):
     return api_multipart("sendVoice", fields, "voice", path)
 
 
+FFMPEG_CACHE = {"path": None, "tried": False}
+
+
+def ffmpeg_bin():
+    """يلاقي ffmpeg، ولو مش موجود بيحاول يثبته (مجاني) مرة واحدة."""
+    if FFMPEG_CACHE["tried"]:
+        return FFMPEG_CACHE["path"]
+    FFMPEG_CACHE["tried"] = True
+    p = shutil.which("ffmpeg")
+    if p:
+        FFMPEG_CACHE["path"] = p
+        return p
+    for c in ("/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/opt/instinct/media/bin/ffmpeg"):
+        if os.path.exists(c):
+            FFMPEG_CACHE["path"] = c
+            return c
+    log("ffmpeg not found, trying install")
+    for cmd in (["sudo", "-n", "apt-get", "update"], ["sudo", "-n", "apt-get", "install", "-y", "ffmpeg"],
+                ["apt-get", "install", "-y", "ffmpeg"]):
+        try:
+            subprocess.run(cmd, capture_output=True, timeout=300)
+        except Exception as e:  # noqa
+            log("ffmpeg install failed", repr(e)[:120])
+        p = shutil.which("ffmpeg")
+        if p:
+            log("ffmpeg installed at", p)
+            FFMPEG_CACHE["path"] = p
+            return p
+    log("ffmpeg unavailable")
+    return None
+
+
 def tts_ogg(text):
     """يحوّل النص لرسالة صوتية OGG/Opus بموديل Gemini. بيرجع المسار أو None."""
     if not GEMINI_API_KEY or not text.strip():
+        log("tts skipped: no gemini key or empty text")
+        return None
+    ff = ffmpeg_bin()
+    if not ff:
+        log("tts skipped: no ffmpeg")
         return None
     url = ("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s"
            % (GEMINI_TTS_MODEL, GEMINI_API_KEY))
@@ -815,9 +852,11 @@ def tts_ogg(text):
             ogg = os.path.join(tmpdir, "a.ogg")
             with open(pcm, "wb") as f:
                 f.write(raw)
-            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "s16le", "-ar", "24000",
-                            "-ac", "1", "-i", pcm, "-c:a", "libopus", "-b:a", "32k", ogg],
-                           capture_output=True, timeout=120)
+            conv = subprocess.run([ff, "-v", "error", "-y", "-f", "s16le", "-ar", "24000",
+                                   "-ac", "1", "-i", pcm, "-c:a", "libopus", "-b:a", "32k", ogg],
+                                  capture_output=True, timeout=120)
+            if conv.returncode != 0:
+                log("ffmpeg convert failed", (conv.stderr or b"")[:200])
             if os.path.exists(ogg) and os.path.getsize(ogg) > 500:
                 log("tts ok bytes:", os.path.getsize(ogg))
                 return ogg

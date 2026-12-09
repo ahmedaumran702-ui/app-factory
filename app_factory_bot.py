@@ -17,6 +17,7 @@
 و Java (JDK) متسطبين، وبيتم تحديدهم من ANDROID_SDK_ROOT.
 """
 
+import base64
 import hashlib
 import json
 import os
@@ -66,6 +67,9 @@ GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 POLL_URL = "https://text.pollinations.ai/openai"
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_TTS_MODEL = os.environ.get("GEMINI_TTS_MODEL", "gemini-2.5-flash-preview-tts")
+GEMINI_VOICE = os.environ.get("GEMINI_VOICE", "Kore")
 
 # النماذج المجانية اللي من غير مفتاح، زي ما هي في إضافة SmartScribe Pro
 # (Nexus gateway + Gemini عبر duckdns + Pollinations). الاسم اللي بيتسجل في اللوج.
@@ -744,6 +748,46 @@ def send_doc(chat_id, path, caption):
                          "document", path)
 
 
+def send_voice(chat_id, path, caption=""):
+    fields = {"chat_id": str(chat_id)}
+    if caption:
+        fields["caption"] = caption[:1000]
+    return api_multipart("sendVoice", fields, "voice", path)
+
+
+def tts_ogg(text):
+    """يحوّل النص لرسالة صوتية OGG/Opus بموديل Gemini. بيرجع المسار أو None."""
+    if not GEMINI_API_KEY or not text.strip():
+        return None
+    url = ("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s"
+           % (GEMINI_TTS_MODEL, GEMINI_API_KEY))
+    body = {"contents": [{"parts": [{"text": text[:900]}]}],
+            "generationConfig": {"responseModalities": ["AUDIO"],
+                                 "speechConfig": {"voiceConfig": {
+                                     "prebuiltVoiceConfig": {"voiceName": GEMINI_VOICE}}}}}
+    try:
+        out = _post_json(url, body, timeout=90)
+        for part in (out["candidates"][0]["content"]["parts"] or []):
+            inline = part.get("inlineData") or part.get("inline_data")
+            if not inline:
+                continue
+            raw = base64.b64decode(inline["data"])
+            tmpdir = tempfile.mkdtemp(prefix="tts_")
+            pcm = os.path.join(tmpdir, "a.pcm")
+            ogg = os.path.join(tmpdir, "a.ogg")
+            with open(pcm, "wb") as f:
+                f.write(raw)
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "s16le", "-ar", "24000",
+                            "-ac", "1", "-i", pcm, "-c:a", "libopus", "-b:a", "32k", ogg],
+                           capture_output=True, timeout=120)
+            if os.path.exists(ogg) and os.path.getsize(ogg) > 500:
+                log("tts ok bytes:", os.path.getsize(ogg))
+                return ogg
+    except Exception as e:
+        log("tts failed", repr(e)[:200])
+    return None
+
+
 def answer_cb(cb_id, text=""):
     return api("answerCallbackQuery", {"callback_query_id": cb_id, "text": text[:190]})
 
@@ -1244,6 +1288,7 @@ def handle_update(state, update):
             return
         send(chat_id, "سمعتك: %s" % transcript[:500])
         text = transcript
+    reply_voice = bool(voice)
 
     if text.startswith("/start"):
         u["stage"] = "idle"
@@ -1342,6 +1387,12 @@ def handle_update(state, update):
         elif AI_ENABLED:
             ans = ai_chat(text)
             if ans:
+                if reply_voice:
+                    ogg = tts_ogg(ans)
+                    if ogg:
+                        r = send_voice(chat_id, ogg, ans[:900])
+                        if r.get("ok"):
+                            return
                 send(chat_id, ans[:3500])
                 return
             send(chat_id, "مقدرتش أرد دلوقتي، جرب تاني بعد شوية.")

@@ -18,6 +18,7 @@
 """
 
 import base64
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -46,6 +47,26 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "ضع-توكن-البوت-هنا")
 OWNER_ID = int(os.environ.get("OWNER_ID", "0"))       # ايدي حسابك في تليجرام (صاحب البوت)
 BOT_USERNAME = os.environ.get("BOT_USERNAME", "")      # اختياري، بدون @
 BOT_TITLE = os.environ.get("BOT_TITLE", "وكيل التطبيقات")   # الاسم اللي بيظهر في رسايل البوت
+
+BOT_NAME = os.environ.get("BOT_NAME", "Smart Mind AI")
+
+# هوية البوت: ثابتة في كل موديل، عشان موديلش يقول إنه GPT أو OpenAI
+IDENTITY = (
+    "اسمك Smart Mind AI (بالعربي: سمارت مايند). إنت مساعد ذكي عربي شغال جوه تليجرام، "
+    "بتفهم وتجاوب في أي موضوع، وبتصنع تطبيقات أندرويد كاملة (APK) من وصف المستخدم، "
+    "وبتقدر تبعت رسايل صوتية بصوتك لما المستخدم يطلب.\n"
+    "قواعد الهوية (مهمة جدا):\n"
+    "- لو حد سألك إنت مين أو مين صاحبك، قول إنك Smart Mind AI، مساعد ذكي بيبني تطبيقات ويرد بالصوت.\n"
+    "- ممنوع تماما تقول إنك GPT أو ChatGPT أو OpenAI أو Claude أو Gemini أو أي اسم موديل أو شركة. "
+    "إنت مش موديل، إنت Smart Mind AI.\n"
+    "- ممنوع تقول إنك مش قادر تبعت رسالة صوتية: إنت قادر، والرسالة الصوتية بتتبعت أوتوماتيك.\n"
+)
+CHAT_STYLE = ("رد بالعربي المصري البسيط، مختصر ومباشر، من غير مقدمات طويلة، وأقل من 800 حرف. "
+              "لو المستخدم سأل سؤال عام جاوب عليه بجدية ومن غير لف ودوران.")
+
+SELF_INTRO = ("أنا Smart Mind AI، مساعد ذكي عربي شغال جوه تليجرام. "
+              "بفهم وأجاوب في أي موضوع، وبصنع تطبيقات أندرويد كاملة من وصفك وتبعتهالك جاهزة، "
+              "وبقدر أرد عليك برسالة صوتية بصوتي لما تطلب مني.")
 
 DAILY_LIMIT = 3              # أقصى عدد تطبيقات لكل مستخدم في اليوم
 MAX_SECTIONS = 20            # أقصى عدد أقسام في التطبيق
@@ -933,70 +954,211 @@ def looks_like_app(text):
     return any(w in t for w in APP_WORDS)
 
 
-def ai_chat(question):
-    """رد عام من النماذج المجانية (مش تطبيق). بيرجع نص أو None."""
+GEMINI_TEXT_MODELS = [("Gemini 3.5 Flash", "gemini-3.5-flash"),
+                      ("Gemini Flash-Lite", "gemini-flash-lite-latest")]
+MODEL_ROTATION = {"i": 0}
+
+
+def model_pool():
+    """كل الموديلات المجانية المتاحة: Gemini بمفتاح + اللي من غير مفتاح + Pollinations."""
+    pool = []
+    if GEMINI_API_KEY:
+        for label, model in GEMINI_TEXT_MODELS:
+            pool.append({"label": label, "kind": "gemini", "target": model})
+    for label, base in NOKEY_TEXT_MODELS:
+        pool.append({"label": label, "kind": "nokey", "target": base})
+    pool.append({"label": "Pollinations", "kind": "pollinations", "target": POLL_URL})
+    return pool
+
+
+def rotated_pool():
+    """نفس القائمة بس مبدوءة من مكان مختلف كل مرة، عشان البوت ميتعلقش بموديل واحد."""
+    pool = model_pool()
+    if not pool:
+        return []
+    start = MODEL_ROTATION["i"] % len(pool)
+    MODEL_ROTATION["i"] = (start + 1) % len(pool)
+    return pool[start:] + pool[:start]
+
+
+def _gemini_text(model, system, user, timeout=60, json_mode=False):
+    url = ("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s"
+           % (model, GEMINI_API_KEY))
+    cfg = {"temperature": 0.7, "maxOutputTokens": 1600}
+    if json_mode:
+        cfg["responseMimeType"] = "application/json"
+    body = {"systemInstruction": {"parts": [{"text": system}]},
+            "contents": [{"role": "user", "parts": [{"text": user}]}],
+            "generationConfig": cfg}
+    out = _post_json(url, body, timeout=timeout)
+    cands = out.get("candidates") or []
+    parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
+    txt = "".join((p.get("text") or "") for p in parts)
+    return _clean_model_text(txt) or None
+
+
+def call_model(entry, system, user, timeout=45, json_mode=False):
+    """ينادي موديل واحد ويرجع النص، أو None لو فشل."""
+    kind = entry["kind"]
+    if kind == "gemini":
+        return _gemini_text(entry["target"], system, user, timeout=timeout, json_mode=json_mode)
+    if kind == "nokey":
+        prompt = system + "\n\n" + user
+        out = _get_json(entry["target"] + urllib.parse.quote(prompt, safe=""), timeout=timeout)
+        return _clean_model_text(out.get("response") or out.get("text") or "") or None
+    if kind == "pollinations":
+        out = _post_json(POLL_URL, {"model": "openai",
+                                    "messages": [{"role": "system", "content": system},
+                                                 {"role": "user", "content": user}]},
+                         timeout=timeout)
+        return _clean_model_text(
+            (out.get("choices") or [{}])[0].get("message", {}).get("content") or "") or None
+    return None
+
+
+def ask_models(system, user, max_tries=6, timeout=45):
+    """يجرّب الموديلات بالترتيب (بيلف كل مرة) لحد ما واحد يرد. بيرجع (اسم الموديل, النص)."""
+    tried = 0
+    for entry in rotated_pool():
+        if tried >= max_tries:
+            break
+        tried += 1
+        try:
+            txt = call_model(entry, system, user, timeout=timeout)
+        except Exception as e:  # noqa
+            log("model failed", entry["label"], repr(e)[:140])
+            txt = None
+        if txt:
+            log("model ok", entry["label"], "chars:", len(txt))
+            return entry["label"], txt
+        log("model empty", entry["label"])
+    return None, None
+
+
+BAD_NAME = re.compile(r"(?i)\b(gpt|chatgpt|openai|claude|llama|deepseek|qwen|gemini)\b")
+
+
+def fix_identity(text):
+    """يشيل أي جملة فيها اسم موديل أجنبي (البوت هو Smart Mind AI)."""
+    if not text:
+        return None
+    if not BAD_NAME.search(text):
+        return text
+    parts = re.split(r"(?<=[.!؟\n])\s+", text)
+    kept = [p for p in parts if not BAD_NAME.search(p)]
+    out = " ".join(kept).strip()
+    return out or None
+
+
+IDENTITY_Q = ("مين انت", "مين إنت", "من انت", "من إنت", "عرفني", "عرّفني", "اسمك", "انت مين",
+              "إنت مين", "who are you", "what are you")
+
+
+def is_identity_question(text):
+    t = (text or "").lower()
+    return any(w in t for w in IDENTITY_Q)
+
+
+VOICE_WORDS = ("صوت", "صوتية", "صوتيه", "صوتى", "بصوتك", "فويس", "voice", "audio", "اسمعني",
+               "اسمعنى", "سمعني", "قولها لي بصوت", "رسالة صوتيه")
+
+
+def wants_voice(text):
+    """المستخدم طالب رد صوتي ولو كتب الطلب بالكتابة."""
+    t = (text or "").lower()
+    return any(w in t for w in VOICE_WORDS)
+
+
+def ai_chat(question, want_voice=False):
+    """رد عام من الموديلات المجانية (مش تطبيق). بيرجع نص أو None."""
     if not AI_ENABLED:
         return None
-    prompt = ("أنت مساعد ذكي ودود. رد بالعربي المصري البسيط، رد مختصر ومباشر "
-              "من غير مقدمات ولا مقدمات طويلة، وخلي الرد أقل من 800 حرف.\n\n"
-              "رسالة المستخدم:\n" + question[:1200])
-    quoted = urllib.parse.quote(prompt, safe="")
-    for label, base in NOKEY_TEXT_MODELS[:4]:
-        try:
-            out = _get_json(base + quoted, timeout=40)
-            txt = _clean_model_text(out.get("response") or out.get("text") or "")
-            if txt:
-                log("chat ok via", label, "chars:", len(txt))
-                return txt
-        except Exception as e:
-            log("chat failed via", label, repr(e)[:140])
-    try:
-        out = _post_json(POLL_URL, {"model": "openai",
-                                    "messages": [{"role": "user", "content": prompt}]})
-        txt = _clean_model_text((out.get("choices") or [{}])[0].get("message", {}).get("content") or "")
-        if txt:
-            log("chat ok via pollinations chars:", len(txt))
-            return txt
-    except Exception as e:
-        log("chat failed via pollinations", repr(e)[:140])
-    return None
+    system = IDENTITY + "\n" + CHAT_STYLE
+    if want_voice:
+        system += ("\nالمستخدم طالب رد صوتي: خلي الرد أقل من 600 حرف، منطوق وطبيعي، "
+                   "من غير إيموجي ولا رموز ولا عناوين ولا نقط، وجمل كاملة.")
+    user = "رسالة المستخدم:\n" + question[:1200]
+    label, txt = ask_models(system, user, max_tries=6)
+    if not txt:
+        return None
+    fixed = fix_identity(txt)
+    if fixed:
+        return fixed
+    if is_identity_question(question):
+        return SELF_INTRO
+    swapped = BAD_NAME.sub("Smart Mind AI", txt).strip()
+    return swapped or None
+
+
+CRITIC_SYSTEM = (
+    "أنت مراجع خبير لتطبيقات أندرويد. هتاخد طلب المستخدم ومسودة مواصفات تطبيق، "
+    "وتحسّنها: تخلي المحتوى أدق وأغنى، تصلح أي معلومة ضعيفة، تزوّد فايدة حقيقية للمستخدم، "
+    "وتخلي الأقسام مترابطة ومنظمة. أرجع JSON فقط بنفس الشكل بالظبط، بدون أي شرح:\n"
+    '{"app_name": "...", "sections": [{"title": "...", "body": "..."}]}'
+)
+
+
+def _spec_score(spec):
+    if not spec:
+        return -1
+    secs = spec.get("sections") or []
+    if spec.get("type") == "counter":
+        return 50 + min(len(spec.get("app_name") or ""), 40)
+    total = sum(len(s.get("body") or "") for s in secs)
+    return len(secs) * 40 + min(total, 4000) // 10
 
 
 def ai_spec(request_text):
-    """يولّد مواصفات التطبيق من وصف حر. بيرجع None لو فشل."""
+    """أكتر من موديل بيشتغلوا مع بعض: 3 مسودات، أحسن واحدة، وبعدها مراجعة وتحسين."""
     if not AI_ENABLED:
         return None
-    prompt = AI_SYSTEM + "\n\nطلب المستخدم:\n" + request_text[:1500]
-    quoted = urllib.parse.quote(prompt, safe="")
-    tries = 0
-    for label, base in NOKEY_TEXT_MODELS:
-        if tries >= 6:
-            break
-        tries += 1
-        try:
-            out = _get_json(base + quoted)
-            content = out.get("response") or out.get("text") or ""
-            spec = clean_spec(_extract_json(_clean_model_text(content)))
-            if spec:
-                log("ai ok via", label, "sections:", len(spec["sections"]))
-                return spec
-            log("ai empty/invalid via", label)
-        except Exception as e:
-            log("ai failed via", label, repr(e)[:160])
+    req = request_text[:1500]
+    pool = rotated_pool()
+    drafts = []
+    valid = []
+    workers = min(6, max(1, len(pool)))
     try:
-        out = _post_json(POLL_URL, {"model": "openai",
-                                    "messages": [{"role": "system", "content": AI_SYSTEM},
-                                                 {"role": "user", "content": request_text[:1500]}]})
-        content = (out.get("choices") or [{}])[0].get("message", {}).get("content") or ""
-        spec = clean_spec(_extract_json(_clean_model_text(content)))
-        if spec:
-            log("ai ok via pollinations sections:", len(spec["sections"]))
-            return spec
-        log("ai empty/invalid via pollinations")
-    except Exception as e:
-        log("ai failed via pollinations", repr(e)[:160])
-    return None
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = {ex.submit(call_model, e, AI_SYSTEM, req, 40, True): e for e in pool[:workers]}
+            for fut in concurrent.futures.as_completed(futs, timeout=55):
+                entry = futs[fut]
+                try:
+                    content = fut.result()
+                except Exception as e:  # noqa
+                    log("draft failed", entry["label"], repr(e)[:120])
+                    continue
+                spec = clean_spec(_extract_json(_clean_model_text(content)))
+                if spec:
+                    valid.append((entry["label"], spec))
+                    log("draft ok via", entry["label"], "sections:", len(spec["sections"]))
+                else:
+                    log("draft invalid via", entry["label"])
+                if len(valid) >= 3:
+                    break
+    except Exception as e:  # noqa
+        log("draft round failed", repr(e)[:160])
+    if not valid:
+        return None
+    valid.sort(key=lambda kv: _spec_score(kv[1]), reverse=True)
+    winner_label, best = valid[0]
+    log("best draft via", winner_label, "of", len(valid), "drafts")
 
+    # مراجعة وتحسين على موديل تاني
+    reviewers = [e for e in rotated_pool() if e["label"] != winner_label][:3]
+    for entry in reviewers:
+        try:
+            content = call_model(entry, CRITIC_SYSTEM,
+                                 "طلب المستخدم:\n" + req + "\n\nالمسودة:\n" +
+                                 json.dumps(best, ensure_ascii=False), timeout=45, json_mode=True)
+            improved = clean_spec(_extract_json(_clean_model_text(content)))
+        except Exception as e:  # noqa
+            log("review failed", entry["label"], repr(e)[:120])
+            continue
+        if improved and _spec_score(improved) >= _spec_score(best):
+            log("review improved via", entry["label"], "sections:", len(improved["sections"]))
+            return improved
+        log("review skipped via", entry["label"])
+    return best
 
 # =====================================================================
 # 5) الحالة
@@ -1385,14 +1547,19 @@ def handle_update(state, update):
                 return
             send(chat_id, "مقدرتش أجهزه أوتوماتيك. نمشي خطوة خطوة.")
         elif AI_ENABLED:
-            ans = ai_chat(text)
+            want_voice = reply_voice or wants_voice(text)
+            ans = ai_chat(text, want_voice=want_voice)
             if ans:
-                if reply_voice:
+                if want_voice:
                     ogg = tts_ogg(ans)
                     if ogg:
                         r = send_voice(chat_id, ogg, ans[:900])
                         if r.get("ok"):
+                            log("voice reply sent chars:", len(ans))
                             return
+                        log("sendVoice failed", str(r)[:200])
+                    else:
+                        log("voice reply skipped: tts returned nothing")
                 send(chat_id, ans[:3500])
                 return
             send(chat_id, "مقدرتش أرد دلوقتي، جرب تاني بعد شوية.")

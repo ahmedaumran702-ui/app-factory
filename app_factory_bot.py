@@ -477,14 +477,18 @@ def build_apk(spec, workdir, chat_id=0, keystore=None):
 
     if not keystore:
         keystore = os.path.join(os.path.dirname(os.path.abspath(__file__)), "appfactory.jks")
+    if not os.path.exists(keystore):
+        # مفيش مفتاح توقيع: نعمل واحد جديد (JKS عشان apksigner يقدر يقراه في كل إصدارات build-tools)
+        run(["keytool", "-genkeypair", "-keystore", keystore, "-storetype", "JKS",
+             "-alias", "appfactory", "-storepass", "appfactory", "-keypass", "appfactory",
+             "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000",
+             "-dname", "CN=App Factory, O=App Factory, C=EG"])
         if not os.path.exists(keystore):
-            run(["keytool", "-genkeypair", "-keystore", keystore, "-alias", "appfactory",
-                 "-storepass", "appfactory", "-keypass", "appfactory", "-keyalg", "RSA",
-                 "-keysize", "2048", "-validity", "10000",
-                 "-dname", "CN=App Factory, O=App Factory, C=EG"])
+            raise RuntimeError("keytool مأنشأش ملف التوقيع")
 
     final = os.path.join(out, "app.apk")
     run([os.path.join(bt, "apksigner"), "sign", "--ks", keystore,
+         "--ks-key-alias", "appfactory",
          "--ks-pass", "pass:appfactory", "--key-pass", "pass:appfactory", "--out", final, aligned])
     run([os.path.join(bt, "apksigner"), "verify", final])
     return final, pkg

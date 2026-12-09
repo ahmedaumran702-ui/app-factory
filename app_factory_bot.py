@@ -1440,10 +1440,15 @@ def web_agent(chat_id, goal, max_steps=8):
 
 
 def looks_like_web_task(text):
+    """مهمة على موقع نت: فتح موقع، تسجيل، تعبئة فورم، حجز، تنزيل."""
     t = (text or "").lower()
-    words = ("افتح موقع", "ادخل على", "ادخل علي", "سجل دخول", "سجّل دخول", "اعمل حساب",
-             "احجز", "املأ", "املأ الفورم", "نفذ مهمة", "موقع ", "website", "browser")
-    return any(w in t for w in words)
+    if "http://" in t or "https://" in t:
+        return True
+    if any(w in t for w in ("سجل دخول", "سجّل دخول", "اعمل حساب", "نفذ مهمة", "browser")):
+        return True
+    site = ("موقع", "site", "website", "صفحة")
+    verbs = ("افتح", "ادخل", "سجل", "سجّل", "ابحث في", "بحث في", "املأ", "احجز", "نزل", "حمّل", "اشترك")
+    return any(x in t for x in site) and any(v in t for v in verbs)
 
 
 def tg_download(file_id):
@@ -1492,13 +1497,18 @@ def transcribe_audio(data, ext="ogg"):
         return None
 
 
-APP_WORDS = ("تطبيق", "تطبيقات", "برنامج", "ابني", "ابنِ", "اعملي", "اعمل", "اصنع",
-             "app", "apk", "ابلكيشن", "موقع", "لعبة", "سبحة", "عداد", "عدّاد")
+APP_NOUNS = ("تطبيق", "تطبيقات", "ابلكيشن", "أبلكيشن", "ابليكيشن", "apk", "برنامج",
+             "لعبة", "لعبه", "game app")
+APP_VERBS = ("اعمل", "اعملي", "ابني", "ابنِ", "اصنع", "عايز", "محتاج", "عندي فكرة")
 
 
 def looks_like_app(text):
+    """تطبيق بس لما المستخدم يطلب تطبيق صريح. أي حاجة تانية تروح للوكيل العام."""
     t = (text or "").lower()
-    return any(w in t for w in APP_WORDS)
+    if not any(n in t for n in APP_NOUNS):
+        return False
+    # لو قال "تطبيق" بس من غير فعل، برضه طلب تطبيق
+    return True
 
 
 GEMINI_TEXT_MODELS = [("Gemini 3.5 Flash", "gemini-3.5-flash"),

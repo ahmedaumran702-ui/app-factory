@@ -22,6 +22,7 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import signal
@@ -793,6 +794,53 @@ def send_voice(chat_id, path, caption=""):
     return api_multipart("sendVoice", fields, "voice", path)
 
 
+GEMINI_VOICES = [
+    ("Kore", "أنثى هادئة"),
+    ("Puck", "شاب حيوي"),
+    ("Charon", "رجل رسمي"),
+    ("Fenrir", "رجل متحمس"),
+    ("Aoede", "أنثى مرحة"),
+    ("Leda", "بنت صغيرة"),
+    ("Achird", "صوت ودود"),
+    ("Achernar", "صوت ناعم"),
+]
+VOICE_BY_STYLE = [
+    (("رجالي", "رجل", "راجل", "ولد", "male"), "Charon"),
+    (("أنثى", "انثى", "بنت", "نسائي", "female"), "Kore"),
+    (("طفل", "صغير", "عيل", "child"), "Leda"),
+    (("حيوي", "حماس", "متحمس", "energetic"), "Puck"),
+    (("هادي", "هادئ", "ناعم", "calm", "soft"), "Achernar"),
+    (("رسمي", "جدي", "مذيع", "formal"), "Alnilam"),
+    (("ودود", "طبيعي", "صديق", "friendly"), "Achird"),
+]
+VOICE_CHANGE_WORDS = ("غير صوتك", "غيّر صوتك", "بدل صوتك", "بدّل صوتك", "صوت تاني",
+                      "صوت تانى", "صوت مختلف", "غير الصوت", "غيّر الصوت", "اختار صوت",
+                      "أصوات", "اصوات", "change your voice", "change voice")
+VOICE_SAMPLE = "أهلا بيك، ده صوتي الجديد. قولي تحب نعمل إيه النهاردة؟"
+
+
+def wants_voice_change(text):
+    t = (text or "").lower()
+    return any(w in t for w in VOICE_CHANGE_WORDS)
+
+
+def voice_menu():
+    rows = [[{"text": "%s - %s" % (n, d), "callback_data": "v:" + n}] for n, d in GEMINI_VOICES]
+    rows.append([{"text": "صوت عشوائي", "callback_data": "v:random"}])
+    return rows
+
+
+def pick_voice_from_text(text):
+    t = (text or "").lower()
+    for name, _ in GEMINI_VOICES:
+        if name.lower() in t:
+            return name
+    for words, name in VOICE_BY_STYLE:
+        if any(w in t for w in words):
+            return name
+    return None
+
+
 FFMPEG_CACHE = {"path": None, "tried": False}
 
 
@@ -825,7 +873,7 @@ def ffmpeg_bin():
     return None
 
 
-def tts_ogg(text):
+def tts_ogg(text, voice=None):
     """يحوّل النص لرسالة صوتية OGG/Opus بموديل Gemini. بيرجع المسار أو None."""
     if not GEMINI_API_KEY or not text.strip():
         log("tts skipped: no gemini key or empty text")
@@ -839,9 +887,29 @@ def tts_ogg(text):
     body = {"contents": [{"parts": [{"text": text[:900]}]}],
             "generationConfig": {"responseModalities": ["AUDIO"],
                                  "speechConfig": {"voiceConfig": {
-                                     "prebuiltVoiceConfig": {"voiceName": GEMINI_VOICE}}}}}
+                                     "prebuiltVoiceConfig": {"voiceName": voice or GEMINI_VOICE}}}}}
+    out = None
+    for attempt in (1, 2, 3):
+        try:
+            out = _post_json(url, body, timeout=90)
+            break
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", "replace")[:200]
+            except Exception:
+                pass
+            log("tts http error", e.code, detail)
+            if e.code == 429 and attempt < 3:
+                time.sleep(13)      # الحد المجاني 3 طلبات في الدقيقة
+                continue
+            return None
+        except Exception as e:  # noqa
+            log("tts failed", repr(e)[:200])
+            return None
+    if not out:
+        return None
     try:
-        out = _post_json(url, body, timeout=90)
         for part in (out["candidates"][0]["content"]["parts"] or []):
             inline = part.get("inlineData") or part.get("inline_data")
             if not inline:
@@ -861,7 +929,7 @@ def tts_ogg(text):
                 log("tts ok bytes:", os.path.getsize(ogg))
                 return ogg
     except Exception as e:
-        log("tts failed", repr(e)[:200])
+        log("tts convert failed", repr(e)[:200])
     return None
 
 
@@ -1220,11 +1288,50 @@ def ai_spec(request_text):
 # 5) الحالة
 # =====================================================================
 
+ENC_MAGIC = b"AFENC1"      # علامة إن الملف مشفر
+# مفتاح تشفير الحالة: من السر STATE_KEY لو موجود، وإلا مشتق من توكن البوت نفسه
+# (التوكن سر موجود بالفعل في البيئة، ومش بيتطبع ولا بيتخزن في المستودع)
+STATE_KEY = os.environ.get("STATE_KEY", "")
+if not STATE_KEY and BOT_TOKEN and len(BOT_TOKEN) > 20:
+    STATE_KEY = hashlib.sha256(("appfactory-state:" + BOT_TOKEN).encode("utf-8")).hexdigest()
+
+
+def _openssl(args, raw):
+    env = dict(os.environ)
+    env["AF_STATE_KEY"] = STATE_KEY
+    return subprocess.run(["openssl"] + args + ["-pass", "env:AF_STATE_KEY"],
+                          input=raw, capture_output=True, env=env, timeout=90)
+
+
+def _encrypt(raw):
+    if not STATE_KEY:
+        return raw
+    r = _openssl(["enc", "-aes-256-cbc", "-pbkdf2", "-salt"], raw)
+    if r.returncode != 0 or not r.stdout:
+        log("state encrypt failed", (r.stderr or b"")[:160])
+        return raw
+    return ENC_MAGIC + r.stdout
+
+
+def _decrypt(raw):
+    if not raw.startswith(ENC_MAGIC):
+        return raw
+    if not STATE_KEY:
+        log("state is encrypted but STATE_KEY is missing")
+        return b"{}"
+    r = _openssl(["enc", "-d", "-aes-256-cbc", "-pbkdf2"], raw[len(ENC_MAGIC):])
+    if r.returncode != 0:
+        log("state decrypt failed", (r.stderr or b"")[:160])
+        return b"{}"
+    return r.stdout
+
+
 def load_state():
     if os.path.exists(STATE_FILE):
         try:
-            with open(STATE_FILE, encoding="utf-8") as f:
-                return json.load(f)
+            with open(STATE_FILE, "rb") as f:
+                raw = _decrypt(f.read())
+            return json.loads(raw.decode("utf-8"))
         except Exception:
             log("state corrupted, starting fresh")
     return {"offset": 0, "users": {}, "builds": {}, "counter": 0}
@@ -1232,8 +1339,9 @@ def load_state():
 
 def save_state(state):
     tmp = STATE_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=1)
+    raw = _encrypt(json.dumps(state, ensure_ascii=False, indent=1).encode("utf-8"))
+    with open(tmp, "wb") as f:
+        f.write(raw)
     os.replace(tmp, STATE_FILE)
 
 
@@ -1455,6 +1563,17 @@ def handle_update(state, update):
         u = user(state, chat_id)
         answer_cb(cb["id"])
         data = cb.get("data", "")
+        if data.startswith("v:"):
+            choice = data[2:]
+            if choice == "random":
+                choice = random.choice([n for n, _ in GEMINI_VOICES])
+            u["voice"] = choice
+            save_state(state)
+            send(chat_id, "تمام، صوتي بقا %s. اسمعني:" % choice)
+            ogg = tts_ogg(VOICE_SAMPLE, voice=choice)
+            if ogg:
+                send_voice(chat_id, ogg)
+            return
         if data == "new":
             start_new(chat_id, u)
         elif data == "build":
@@ -1541,6 +1660,19 @@ def handle_update(state, update):
              % (len(state["users"]), total, u["quota"]["count"], DAILY_LIMIT))
         return
 
+    if u.get("stage", "idle") == "idle" and wants_voice_change(text):
+        picked = pick_voice_from_text(text)
+        if picked:
+            u["voice"] = picked
+            save_state(state)
+            send(chat_id, "تمام، غيرت صوتي لـ %s. اسمع:" % picked)
+            ogg = tts_ogg(VOICE_SAMPLE, voice=picked)
+            if ogg:
+                send_voice(chat_id, ogg)
+        else:
+            send(chat_id, "اختار الصوت اللي يعجبك (كل صوت له طابع):", kb(voice_menu()))
+        return
+
     stage = u.get("stage", "idle")
     if stage == "confirm" and re.match(r"^(غيّر|غير|تغيير|بدل)\s+الاسم", text):
         u["stage"] = "rename"
@@ -1609,7 +1741,7 @@ def handle_update(state, update):
             ans = ai_chat(text, want_voice=want_voice)
             if ans:
                 if want_voice:
-                    ogg = tts_ogg(ans)
+                    ogg = tts_ogg(ans, voice=u.get("voice"))
                     if ogg:
                         r = send_voice(chat_id, ogg, ans[:900])
                         if r.get("ok"):

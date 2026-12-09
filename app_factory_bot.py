@@ -729,13 +729,19 @@ def git_push_state():
         return
     def run(*a):
         return subprocess.run(a, capture_output=True, text=True, timeout=120)
+    ident = ["-c", "user.name=app-factory-bot",
+             "-c", "user.email=app-factory-bot@users.noreply.github.com"]
     try:
         run("git", "add", STATE_FILE)
-        if run("git", "commit", "-m", "state update [skip ci]").returncode != 0:
+        c = run("git", *ident, "commit", "-m", "state update [skip ci]")
+        if c.returncode != 0:
+            log("state commit skipped:", (c.stdout or c.stderr or "").strip()[-160:])
             return
         if run("git", "push").returncode != 0:
             run("git", "pull", "--rebase", "--no-edit")
-            run("git", "push")
+            push = run("git", "push")
+            if push.returncode != 0:
+                log("state push failed:", (push.stderr or "")[-200:])
     except Exception:
         log("state push failed", traceback.format_exc())
 

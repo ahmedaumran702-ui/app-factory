@@ -1098,7 +1098,7 @@ def gh_search(query, limit=5):
     url = ("https://api.github.com/search/repositories?q=%s&sort=stars&order=desc&per_page=%d"
            % (urllib.parse.quote(query), limit))
     try:
-        out = _get_json(url, timeout=30)
+        out = _gh_get(url)
         items = out.get("items") or []
         found = [(i.get("full_name"), i.get("html_url"), i.get("description") or "") for i in items]
         log("gh search", query[:40], "->", len(found), "repos")
@@ -1527,32 +1527,106 @@ GH_WORDS = ("جيت هاب", "جيتهاب", "جيثب", "جت هاب", "github"
 
 
 def looks_like_github_search(text):
-    """بحث حقيقي على GitHub: لازم كلمة GitHub + فعل بحث."""
+    """بحث حقيقي على GitHub: كلمة GitHub، أو كلمة مستودع/ريبو مع فعل بحث."""
     t = (text or "").lower()
-    if not any(w in t for w in GH_WORDS):
+    has_gh = any(w in t for w in GH_WORDS)
+    has_repo = any(w in t for w in ("مستودع", "ريبو", "repository", "repo"))
+    if not (has_gh or has_repo):
         return False
-    return any(v in t for v in ("ابحث", "دور", "بحث", "هات", "جيب", "لاقي", "search", "find"))
+    return any(v in t for v in ("ابحث", "دور", "بحث", "هات", "جيب", "لاقي", "رابط", "search", "find"))
 
 
-def github_search_reply(text):
-    """نتايج بحث GitHub في شكل قائمة قصيرة بلينكات، ومش بيرجع فاضي أبداً."""
+GH_TOKEN = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+
+
+def _gh_get(url, timeout=30):
+    """طلب GitHub، بمفتاح لو موجود عشان الحد يبقى 5000/ساعة بدل 10/دقيقة."""
+    h = {"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"}
+    if GH_TOKEN:
+        h["Authorization"] = "Bearer " + GH_TOKEN
+    req = urllib.request.Request(url, headers=h)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def gh_users(query, limit=3):
+    """بحث عن مستخدمين على GitHub (من غير مفتاح)."""
+    url = ("https://api.github.com/search/users?q=%s&per_page=%d"
+           % (urllib.parse.quote(query), limit))
+    try:
+        out = _gh_get(url)
+        return [(i.get("login"), i.get("html_url")) for i in (out.get("items") or [])]
+    except Exception as e:  # noqa
+        log("gh users failed", repr(e)[:140])
+        return []
+
+
+def gh_user_repos(login, limit=5):
+    """أحدث مستودعات مستخدم معيّن على GitHub."""
+    url = ("https://api.github.com/users/%s/repos?sort=updated&per_page=%d"
+           % (urllib.parse.quote(login), limit))
+    try:
+        out = _gh_get(url)
+        return [(r.get("full_name"), r.get("html_url"), r.get("description") or "")
+                for r in (out or [])]
+    except Exception as e:  # noqa
+        log("gh repos failed", repr(e)[:140])
+        return []
+
+
+def _gh_clean_query(text):
+    """يشيل كلام الطلب ويسيب كلمات البحث."""
     q = text or ""
     for w in GH_WORDS:
         q = re.sub(re.escape(w), " ", q, flags=re.I)
-    for v in ("ابحث لي في", "ابحث لي", "ابحث في", "دور لي على", "دور على", "دور لي",
-              "هات لي", "جيب لي", "بحث عن", "ابحث", "دور", "هات", "جيب", "لاقي",
-              "search for", "search", "find"):
+    for v in ("ابحث لي في", "ابحث لي عن", "ابحث عن", "ابحث لي", "ابحث في", "ابحث",
+              "دور لي على", "دور على", "دور لي", "هات لي", "جيب لي", "بحث عن",
+              "دور", "هات", "جيب", "لاقي", "search for", "search", "find"):
         q = re.sub(re.escape(v), " ", q, flags=re.I)
     q = re.sub(r"\b(عن|في|على|لي|من فضلك|لو سمحت|يا)\b", " ", q)
     q = re.sub(r"\s+", " ", q).strip(" .،:!?-")
-    if len(q) < 2:
-        q = "android app"
-    found = gh_search(q, limit=5)
-    if not found:
-        return ("مش لاقي نتايج من GitHub دلوقتي. تقدر تدور بنفسك على: "
-                "https://github.com/search?q=%s&type=repositories" % urllib.parse.quote(q))
-    lines = ["نتايج البحث على GitHub عن: %s" % q, ""]
-    for name, url, desc in found:
+    return q
+
+
+def ai_search_query(text):
+    """الموديل يطلّع كلمات البحث الحقيقية من الجملة الطويلة."""
+    sys_p = ("استخرج من رسالة المستخدم كلمات البحث المناسبة لبحث في GitHub. "
+             "أرجع كلمات البحث فقط في سطر واحد، بدون أي شرح، وبدون كلمات مثل ابحث أو هات أو مستودع.")
+    try:
+        label, txt = ask_models(sys_p, (text or "")[:400], max_tries=2, timeout=20)
+        q = _clean_model_text(txt or "").strip()
+        q = (q.splitlines() or [""])[0][:80]
+        return q.strip(" .،:!?\"'")
+    except Exception as e:  # noqa
+        log("ai query extract failed", repr(e)[:120])
+        return ""
+
+
+def _gh_user_candidates(q):
+    """احتمالات اسم الحساب: زي ما هو، أول+آخر اسم، ملزوق، وتهجئات بديلة."""
+    cands = [q]
+    parts = (q or "").split()
+    if len(parts) >= 2:
+        cands.append(parts[0] + " " + parts[-1])
+        cands.append("".join(parts).lower())
+        cands.append(parts[0] + parts[-1])
+    alts = {"imran": "omran", "omran": "imran", "emran": "omran", "aumran": "omran",
+            "wael": "wail", "wail": "wael", "ahmad": "ahmed", "ahmed": "ahmad"}
+    low = (q or "").lower()
+    for a, b in alts.items():
+        if a in low:
+            cands.append(re.sub(a, b, q, flags=re.I))
+    out = []
+    for c in cands:
+        c = (c or "").strip()
+        if c and c.lower() not in [x.lower() for x in out]:
+            out.append(c)
+    return out
+
+
+def _gh_list(title, items):
+    lines = [title, ""]
+    for name, url, desc in items:
         d = (desc or "").strip()
         lines.append("• %s\n%s%s" % (name, url, ("\n" + d[:110]) if d else ""))
     lines.append("")
@@ -1560,93 +1634,64 @@ def github_search_reply(text):
     return "\n".join(lines)[:3500]
 
 
-UA_WEB = {"User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                            "(KHTML, like Gecko) Chrome/122.0 Safari/537.36")}
-
-NET_WORDS = ("على النت", "في النت", "على الانترنت", "على الإنترنت", "في الانترنت", "في الإنترنت",
-             "الويب", "الانترنت", "الإنترنت", "جوجل", "google", "web search", "search the web")
-SEARCH_VERBS = ("ابحث", "دور", "هات", "جيب", "لاقي", "اعمل بحث", "عايز بحث",
-                "search", "find", "look up")
-
-
-def looks_like_web_search(text):
-    """بحث ويب حقيقي: فعل بحث صريح + إشارة للنت."""
-    t = (text or "").lower()
-    if looks_like_github_search(text):
-        return False
-    if not any(x in t for x in NET_WORDS):
-        return False
-    return any(v in t for v in SEARCH_VERBS)
-
-
-def _get_text(url, timeout=25):
-    req = urllib.request.Request(url, headers=UA_WEB)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read().decode("utf-8", "replace")
-
-
-def _ddg_unwrap(href):
-    if href.startswith("//"):
-        href = "https:" + href
-    m = re.search(r"[?&]uddg=([^&]+)", href)
-    if m:
-        return urllib.parse.unquote(m.group(1))
-    return href
-
-
-def web_search(query, limit=5):
-    """بحث ويب مجاني من غير أي مفتاح: DuckDuckGo HTML، وبعده ويكيبيديا كخطة بديلة."""
-    q = urllib.parse.quote(query)
-    out = []
-    try:
-        h = _get_text("https://html.duckduckgo.com/html/?q=" + q)
-        blocks = re.findall(r'(?is)<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>(.*?)(?=<a[^>]+class="result__a"|\Z)', h)
-        for href, title, rest in blocks:
-            t = re.sub(r"(?s)<.*?>", "", title).strip()
-            sn = re.search(r'(?is)class="result__snippet"[^>]*>(.*?)</a>', rest)
-            snip = re.sub(r"(?s)<.*?>", " ", sn.group(1)).strip() if sn else ""
-            if t:
-                out.append((t, _ddg_unwrap(href), snip))
-            if len(out) >= limit:
-                break
-    except Exception as e:
-        log("web search ddg failed", repr(e)[:140])
-    if not out:
-        try:
-            j = json.loads(_get_text("https://ar.wikipedia.org/w/api.php?action=opensearch&limit=%d&format=json&search=%s"
-                                     % (limit, q)))
-            for t, u in zip(j[1], j[3]):
-                out.append((t, u, "من ويكيبيديا"))
-        except Exception as e:
-            log("web search wiki failed", repr(e)[:140])
-    log("web search", query[:40], "->", len(out))
-    return out
-
-
-def web_search_reply(text):
-    """نتايج بحث الويب في شكل قائمة بلينكات، ومش بيرجع فاضي أبداً."""
-    q = text or ""
-    for v in ("على الانترنت", "على الإنترنت", "في الانترنت", "في الإنترنت", "على النت",
-              "في النت", "على الويب", "على جوجل", "الانترنت", "الإنترنت", "جوجل",
-              "ابحث لي على", "ابحث لي في", "ابحث لي", "ابحث على", "ابحث في", "اعمل بحث عن",
-              "اعمل بحث", "عايز بحث عن", "دور لي على", "دور على", "دور لي", "هات لي", "جيب لي",
-              "لاقي لي", "ابحث", "دور", "هات", "جيب", "لاقي", "search for", "search", "find",
-              "look up", "النت"):
-        q = re.sub(re.escape(v), " ", q, flags=re.I)
-    q = re.sub(r"\b(عن|في|على|لي|من فضلك|لو سمحت|يا|هو|هي)\b", " ", q)
-    q = re.sub(r"\s+", " ", q).strip(" .،:!?-")
-    if len(q) < 2:
-        q = (text or "").strip()[:80]
-    res = web_search(q, 5)
-    if not res:
-        return ("مش قادر أجيب نتايج من النت دلوقتي. تقدر تدور بنفسك على: "
-                "https://duckduckgo.com/?q=%s" % urllib.parse.quote(q))
-    lines = ["نتايج البحث على النت عن: %s" % q, ""]
-    for t, u, snip in res:
-        lines.append("• %s\n%s%s" % (t, u, ("\n" + snip[:120]) if snip else ""))
-    lines.append("")
-    lines.append("قولي لو عايز تفاصيل أكتر عن أي نتيجة.")
-    return "\n".join(lines)[:3500]
+def github_search_reply(text):
+    """بحث GitHub: مستودعات الأول، وبعدها مستخدمين ومستودعاتهم، ومش بيرجع فاضي أبداً."""
+    queries = []
+    for c in (ai_search_query(text), _gh_clean_query(text)):
+        c = (c or "").strip()
+        if c and c.lower() not in [x.lower() for x in queries]:
+            queries.append(c)
+    if not queries:
+        queries = ["android app"]
+    variants = []
+    for q in queries:
+        for c in _gh_user_candidates(q):
+            if c.lower() not in [x.lower() for x in variants]:
+                variants.append(c)
+    log("gh queries", " | ".join(variants)[:160])
+    for i, q in enumerate(variants):
+        if i >= 4:
+            break
+        found = gh_search(q, limit=5)
+        if found:
+            return _gh_list("نتايج البحث على GitHub عن: %s" % q, found)
+    # مفيش مستودعات: نشوف لو ده اسم شخص/حساب
+    user_queries = []
+    for q in queries:
+        for c in _gh_user_candidates(q):
+            if c.lower() not in [x.lower() for x in user_queries]:
+                user_queries.append(c)
+    calls = 0
+    for q in user_queries:
+        if calls >= 6:
+            break
+        calls += 1
+        users = gh_users(q, limit=8)
+        toks = [w.lower() for w in re.findall(r"[A-Za-z]{3,}", q)]
+        if toks and len(toks) > 1:
+            strict = [(lg, u) for lg, u in users
+                      if all(t in lg.lower().replace("-", "").replace("_", "") for t in toks)]
+            loose = [(lg, u) for lg, u in users
+                     if sum(1 for t in toks if t in lg.lower().replace("-", "").replace("_", "")) >= 2]
+            users = strict or loose
+        for login, uurl in users:
+            repos = gh_user_repos(login, 5)
+            if repos:
+                lines = ["لقيت الحساب %s على GitHub: %s" % (login, uurl), "", "أحدث مستودعاته:"]
+                for name, url, desc in repos:
+                    d = (desc or "").strip()
+                    lines.append("• %s\n%s%s" % (name, url, ("\n" + d[:110]) if d else ""))
+                return "\n".join(lines)[:3500]
+        if users:
+            lines = ["لقيت حسابات على GitHub:"]
+            for login, uurl in users:
+                lines.append("• %s\n%s" % (login, uurl))
+            return "\n".join(lines)[:2000]
+    q = queries[0]
+    return ("مش لاقي مستودع بالاسم ده بالظبط على GitHub.\n"
+            "دي نتايج البحث عن المستخدمين بالاسم: https://github.com/search?q=%s&type=users\n"
+            "وندور على المستودعات: https://github.com/search?q=%s&type=repositories"
+            % (urllib.parse.quote(q), urllib.parse.quote(q)))
 
 
 def looks_like_app(text):

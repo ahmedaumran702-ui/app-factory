@@ -1,5 +1,5 @@
 {
- "offset": 977024366,
+ "offset": 977024367,
  "users": {
   "8988809386": {
    "stage": "idle",
@@ -11,12 +11,13 @@
    "apps": []
   },
   "7784426496": {
-   "stage": "credit",
+   "stage": "confirm",
    "draft": {
     "app_name": "سبحة إلكترونية",
     "sections": [],
     "type": "counter",
-    "ai": true
+    "ai": true,
+    "credit": "Ahmed Omran"
    },
    "quota": {
     "day": "2026-12-09",

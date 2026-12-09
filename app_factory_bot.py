@@ -69,7 +69,7 @@ SELF_INTRO = ("أنا Smart Mind AI، مساعد ذكي عربي شغال جوه
               "بفهم وأجاوب في أي موضوع، وبصنع تطبيقات أندرويد كاملة من وصفك وتبعتهالك جاهزة، "
               "وبقدر أرد عليك برسالة صوتية بصوتي لما تطلب مني.")
 
-DAILY_LIMIT = 3              # أقصى عدد تطبيقات لكل مستخدم في اليوم
+DAILY_LIMIT = 0              # 0 = من غير حد: عدد التطبيقات غير محدود
 MAX_SECTIONS = 20            # أقصى عدد أقسام في التطبيق
 MAX_SECTION_CHARS = 1200     # أقصى طول لنص القسم
 MAX_APK_MB = 45              # حد تليجرام لرفع الملفات من البوت
@@ -633,12 +633,33 @@ def generate_project(spec, workdir, chat_id=0):
                 '</resources>\n' % (escape(name), escape(about),
                                      escape(spec.get("url") or "https://example.com"), titles, bodies, escape(credit)))
 
+    is_game = (spec.get("type") or "") == "game"
+    if is_game:
+        raw = os.path.join(res, "raw")
+        os.makedirs(raw, exist_ok=True)
+        rows_java = ""
+        for i in range(0, len(GAME_SOUNDS), 2):
+            pair = GAME_SOUNDS[i:i + 2]
+            n_row = i // 2 + 1
+            row = '        LinearLayout row%d = new LinearLayout(this);\n' % n_row
+            row += '        row%d.setOrientation(LinearLayout.HORIZONTAL);\n' % n_row
+            for j, (label, freqs) in enumerate(pair):
+                idx = i + j + 1
+                synth_wav(os.path.join(raw, "snd%d.wav" % idx), freqs)
+                row += '        row%d.addView(pad("%s", R.raw.snd%d, %d));\n' % (n_row, label, idx, idx)
+            row += '        root.addView(row%d);\n' % n_row
+            rows_java += row
+        for name, url, desc in gh_search("cc0 sound effects wav", 3)[:1]:
+            log("sound resource candidate:", name, url[:60])
+
     write_icon(os.path.join(res, "mipmap-xxhdpi", "ic_launcher.png"), color)
     with open(os.path.join(src, "MainActivity.java"), "w", encoding="utf-8") as f:
         if is_web:
             f.write(WEB_JAVA.format(pkg=pkg))
         elif (spec.get("type") or "") == "counter":
             f.write(COUNTER_JAVA.format(pkg=pkg))
+        elif is_game:
+            f.write(GAME_JAVA.format(pkg=pkg, rows=rows_java))
         else:
             f.write(MAIN_JAVA.format(pkg=pkg,
                                      direction="View.LAYOUT_DIRECTION_RTL" if rtl else "View.LAYOUT_DIRECTION_LTR"))
@@ -1038,13 +1059,204 @@ def clean_spec(obj):
         if t and b:
             secs.append({"title": t, "body": b})
     kind = str(obj.get("type") or "content").strip().lower()
-    if kind not in ("content", "web", "counter"):
+    if kind not in ("content", "web", "counter", "game"):
         kind = "content"
     if not name:
         return None
-    if kind != "counter" and not secs:
+    if kind not in ("counter", "game") and not secs:
         return None
     return {"app_name": name, "sections": secs, "type": kind}
+
+
+# =====================================================================
+# 4c) أدوات عامة: بحث في GitHub، تنزيل ملفات، وأصوات حقيقية للتطبيقات
+# =====================================================================
+
+def gh_search(query, limit=5):
+    """بحث في GitHub عن مستودعات (من غير مفتاح)."""
+    url = ("https://api.github.com/search/repositories?q=%s&sort=stars&order=desc&per_page=%d"
+           % (urllib.parse.quote(query), limit))
+    try:
+        out = _get_json(url, timeout=30)
+        items = out.get("items") or []
+        found = [(i.get("full_name"), i.get("html_url"), i.get("description") or "") for i in items]
+        log("gh search", query[:40], "->", len(found), "repos")
+        return found
+    except Exception as e:  # noqa
+        log("gh search failed", repr(e)[:140])
+        return []
+
+
+def download_file(url, dest, max_mb=6):
+    """ينزّل ملف من النت ويحفظه. بيرجع المسار أو None."""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=45) as r:
+            data = r.read(max_mb * 1024 * 1024 + 1)
+        if not data or len(data) > max_mb * 1024 * 1024:
+            return None
+        with open(dest, "wb") as f:
+            f.write(data)
+        log("downloaded", url[:60], len(data), "bytes")
+        return dest
+    except Exception as e:  # noqa
+        log("download failed", url[:60], repr(e)[:120])
+        return None
+
+
+def synth_wav(path, freqs, dur_ms=320, rate=22050):
+    """يعمل ملف WAV حقيقي (نغمات) من غير أي مكتبة خارجية."""
+    import math
+    import struct
+    import wave
+    n = int(rate * dur_ms / 1000.0)
+    frames = bytearray()
+    for i in range(n):
+        t = i / float(rate)
+        env = min(1.0, i / 400.0) * min(1.0, (n - i) / 800.0)
+        val = 0.0
+        for f in freqs:
+            val += math.sin(2 * math.pi * f * t)
+        val = int(max(-1.0, min(1.0, (val / max(1, len(freqs))) * env)) * 26000)
+        frames += struct.pack("<h", val)
+    w = wave.open(path, "wb")
+    w.setnchannels(1)
+    w.setsampwidth(2)
+    w.setframerate(rate)
+    w.writeframes(bytes(frames))
+    w.close()
+    return path
+
+
+GAME_SOUNDS = [
+    ("صوت ١", [523, 659]),
+    ("صوت ٢", [659, 784]),
+    ("صوت ٣", [784, 988]),
+    ("صوت ٤", [440, 554]),
+    ("صوت ٥", [988, 1175]),
+    ("صوت ٦", [392, 494]),
+]
+
+GAME_JAVA = r"""package {pkg};
+
+import android.app.Activity;
+import android.content.Context;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.media.MediaPlayer;
+import android.os.Bundle;
+import android.os.Vibrator;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+public class MainActivity extends Activity {{
+    private int score = 0;
+    private TextView scoreView;
+    private TextView hintView;
+    private MediaPlayer mp;
+
+    private void play(int res) {{
+        try {{
+            if (mp != null) {{ mp.release(); }}
+            mp = MediaPlayer.create(this, res);
+            if (mp != null) {{ mp.start(); }}
+        }} catch (Exception e) {{ }}
+        try {{
+            Vibrator v = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+            if (v != null) {{ v.vibrate(35); }}
+        }} catch (Exception e) {{ }}
+    }}
+
+    private Button pad(String label, final int res, final int points) {{
+        Button b = new Button(this);
+        b.setText(label);
+        b.setTextSize(18);
+        b.setAllCaps(false);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lp.setMargins(6, 6, 6, 6);
+        b.setLayoutParams(lp);
+        b.setOnClickListener(new View.OnClickListener() {{
+            public void onClick(View v) {{
+                score += points;
+                scoreView.setText("النقاط: " + score);
+                hintView.setText("آخر صوت: " + ((Button) v).getText());
+                play(res);
+            }}
+        }});
+        return b;
+    }}
+
+    @Override
+    protected void onCreate(Bundle b) {{
+        super.onCreate(b);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(Color.parseColor("#0E1B17"));
+        root.setPadding(28, 44, 28, 28);
+        root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+
+        TextView title = new TextView(this);
+        title.setText(getString(R.string.app_name));
+        title.setTextSize(24);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(Color.WHITE);
+        title.setGravity(Gravity.CENTER);
+        root.addView(title);
+
+        scoreView = new TextView(this);
+        scoreView.setText("النقاط: 0");
+        scoreView.setTextSize(32);
+        scoreView.setTextColor(Color.parseColor("#4ADE80"));
+        scoreView.setGravity(Gravity.CENTER);
+        scoreView.setPadding(0, 20, 0, 14);
+        root.addView(scoreView);
+
+        hintView = new TextView(this);
+        hintView.setText("دوس على أي زرار تسمع صوته");
+        hintView.setTextSize(16);
+        hintView.setTextColor(Color.parseColor("#9FB3AD"));
+        hintView.setGravity(Gravity.CENTER);
+        hintView.setPadding(0, 0, 0, 16);
+        root.addView(hintView);
+
+{rows}
+        Button reset = new Button(this);
+        reset.setText("تصفير النقاط");
+        reset.setOnClickListener(new View.OnClickListener() {{
+            public void onClick(View v) {{
+                score = 0;
+                scoreView.setText("النقاط: 0");
+            }}
+        }});
+        root.addView(reset);
+
+        TextView credit = new TextView(this);
+        credit.setText(getString(R.string.credit));
+        credit.setTextSize(13);
+        credit.setTextColor(Color.parseColor("#7A8C86"));
+        credit.setGravity(Gravity.CENTER);
+        credit.setPadding(0, 26, 0, 0);
+        root.addView(credit);
+
+        ScrollView sc = new ScrollView(this);
+        sc.addView(root);
+        setContentView(sc);
+    }}
+
+    @Override
+    protected void onDestroy() {{
+        if (mp != null) {{ mp.release(); mp = null; }}
+        super.onDestroy();
+    }}
+}}
+"""
 
 
 def tg_download(file_id):
@@ -1423,7 +1635,7 @@ HELP = (
     "/myapps تطبيقاتي\n"
     "/cancel إلغاء\n"
     "/help مساعدة\n\n"
-    "الحد اليومي: %d تطبيقات." % DAILY_LIMIT
+    "الحد اليومي: مفتوح (من غير حد)."
 )
 
 WELCOME = (
@@ -1503,6 +1715,9 @@ def confirm_screen(chat_id, u):
 
 
 def quota_left(u):
+    """مفيش حد يومي: كل مستخدم يبني براحته."""
+    if not DAILY_LIMIT:
+        return 10 ** 9
     return max(0, DAILY_LIMIT - u["quota"]["count"])
 
 
@@ -1604,7 +1819,7 @@ def handle_update(state, update):
             if u["stage"] != "confirm":
                 send(chat_id, "مفيش طلب جاهز. ابعت /new.")
             elif quota_left(u) <= 0:
-                send(chat_id, "وصلت للحد اليومي (%d تطبيقات). جرب بكرة." % DAILY_LIMIT)
+                send(chat_id, "مش قادر أبني دلوقتي. جرب تاني بعد شوية.")
                 u["stage"] = "idle"
             else:
                 u["stage"] = "building"
@@ -1681,7 +1896,7 @@ def handle_update(state, update):
             return
         total = len(state.get("builds", {}))
         send(chat_id, "عدد المستخدمين: %d\nعدد التطبيقات المبنية: %d\nالحصة النهاردة: %d/%d"
-             % (len(state["users"]), total, u["quota"]["count"], DAILY_LIMIT))
+             % (len(state["users"]), total, u["quota"]["count"]))
         return
 
     if u.get("stage", "idle") == "idle" and wants_voice_change(text):
@@ -1752,6 +1967,9 @@ def handle_update(state, update):
             if spec:
                 if re.search(r"سبح|تسبيح|عداد|عدّاد|counter", text):
                     spec["type"] = "counter"
+                    spec["sections"] = []
+                elif re.search(r"لعبة|لعبه|أصوات|اصوات|موسيقى|game|sound", text):
+                    spec["type"] = "game"
                     spec["sections"] = []
                 u["draft"] = {"app_name": spec["app_name"],
                               "sections": spec.get("sections") or [],

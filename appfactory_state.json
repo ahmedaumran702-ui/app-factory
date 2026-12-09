@@ -1,5 +1,5 @@
 {
- "offset": 977024367,
+ "offset": 977024368,
  "users": {
   "8988809386": {
    "stage": "idle",
@@ -11,17 +11,11 @@
    "apps": []
   },
   "7784426496": {
-   "stage": "confirm",
-   "draft": {
-    "app_name": "سبحة إلكترونية",
-    "sections": [],
-    "type": "counter",
-    "ai": true,
-    "credit": "Ahmed Omran"
-   },
+   "stage": "idle",
+   "draft": {},
    "quota": {
     "day": "2026-12-09",
-    "count": 1
+    "count": 2
    },
    "apps": [
     {
@@ -30,6 +24,13 @@
      "pkg": "com.appfactory.u426496.appbae7d",
      "at": 1796836786,
      "size": 0.01
+    },
+    {
+     "id": "b0003",
+     "name": "سبحة إلكترونية",
+     "pkg": "com.appfactory.u426496.app41e3f",
+     "at": 1796837622,
+     "size": 0.02
     }
    ]
   }
@@ -40,8 +41,14 @@
    "pkg": "com.appfactory.u426496.appbae7d",
    "name": "قم بتثبيت تطبيقات كارس والصباح والمساء",
    "ok": true
+  },
+  "b0003": {
+   "chat": 7784426496,
+   "pkg": "com.appfactory.u426496.app41e3f",
+   "name": "سبحة إلكترونية",
+   "ok": true
   }
  },
- "counter": 2,
+ "counter": 3,
  "initialized": true
 }

@@ -1,7 +1,9 @@
 name: app-factory-bot
 
-# البوت بيشتغل من هنا كل 5 دقايق: يسأل تليجرام لو فيه طلبات، يبني التطبيق، يبعته، ويقفل.
-# مجاني بالكامل على المستودعات العامة (public) ومش محتاج أي سيرفر.
+# البوت بيشتغل جوه GitHub Actions: نسخة واحدة شغالة باستمرار بتسأل تليجرام
+# كل ثانية تقريبًا، فلما حد يبعت رسالة البوت بيرد فورًا.
+# كل ما النسخة تقرب تخلص، اللي بعدها بتبدأ من مكانها من غير ما تكرر ردود.
+# مجاني بالكامل على المستودع العام (public).
 
 on:
   schedule:
@@ -9,8 +11,8 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "run = البوت يرد على تليجرام | build = بناء تطبيق تجريبي بس"
-        default: "run"
+        description: "serve = البوت شغال | once = دورة واحدة | build = بناء تجريبي"
+        default: "serve"
 
 concurrency:
   group: app-factory-bot
@@ -18,21 +20,19 @@ concurrency:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
-  bot:
+  build:
+    if: ${{ github.event.inputs.mode == 'build' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Java 17
-        uses: actions/setup-java@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
-
       - name: Android build tools
         run: |
           set -e
@@ -44,7 +44,35 @@ jobs:
           yes | "$SDKM" --licenses > /dev/null 2>&1 || true
           "$SDKM" "platform-tools" "build-tools;34.0.0" "platforms;34" > /dev/null 2>&1 || true
           ls "$SDK/build-tools" "$SDK/platforms" || true
+      - name: Smoke test build
+        run: python3 app_factory_bot.py --build demo_spec.json /tmp/out
+      - name: Upload test APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-test-apk
+          path: /tmp/out/out/app.apk
 
+  serve:
+    if: ${{ github.event.inputs.mode != 'build' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Android build tools
+        run: |
+          set -e
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          if [ -z "$SDK" ]; then SDK=/usr/local/lib/android/sdk; fi
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          SDKM="$(command -v sdkmanager || echo "$SDK/cmdline-tools/latest/bin/sdkmanager")"
+          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+          "$SDKM" "platform-tools" "build-tools;34.0.0" "platforms;34" > /dev/null 2>&1 || true
+          ls "$SDK/build-tools" "$SDK/platforms" || true
       - name: Signing key (optional secret)
         env:
           KS_B64: ${{ secrets.KEYSTORE_B64 }}
@@ -53,33 +81,33 @@ jobs:
             echo "$KS_B64" | base64 -d > appfactory.jks
             echo "KEYSTORE_PATH=$PWD/appfactory.jks" >> "$GITHUB_ENV"
           fi
-
-      - name: Smoke test build
-        if: ${{ github.event.inputs.mode == 'build' }}
-        run: python3 app_factory_bot.py --build demo_spec.json /tmp/out
-
-      - name: Upload test APK
-        if: ${{ github.event.inputs.mode == 'build' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: smoke-test-apk
-          path: /tmp/out/out/app.apk
-
-      - name: Run bot (one pass)
-        if: ${{ github.event.inputs.mode != 'build' }}
+      - name: Run bot
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           OWNER_ID: ${{ secrets.OWNER_ID }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           STATE_FILE: appfactory_state.json
-        run: python3 app_factory_bot.py --once
-
+          STATE_PUSH: "1"
+          SERVE_MINUTES: "320"
+          POLL_TIMEOUT: "50"
+        run: |
+          if [ "${{ github.event.inputs.mode }}" = "once" ]; then
+            python3 app_factory_bot.py --once
+          else
+            python3 app_factory_bot.py --serve
+          fi
       - name: Save state
-        if: ${{ github.event.inputs.mode != 'build' }}
+        if: always()
         run: |
           git config user.name "app-factory-bot"
           git config user.email "app-factory-bot@users.noreply.github.com"
           git add appfactory_state.json 2>/dev/null || true
           git add appfactory.jks 2>/dev/null || true
           git diff --staged --quiet || git commit -m "state update [skip ci]"
+          git pull --rebase --no-edit || true
           git push || true
+      - name: Hand over to the next run
+        if: ${{ always() && github.event.inputs.mode != 'once' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run app-factory-bot.yml --ref main -f mode=serve || true

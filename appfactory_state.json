@@ -1,7 +1,16 @@
 {
- "offset": 977024350,
+ "offset": 977024355,
  "users": {
   "8988809386": {
+   "stage": "idle",
+   "draft": {},
+   "quota": {
+    "day": "2026-12-09",
+    "count": 0
+   },
+   "apps": []
+  },
+  "7784426496": {
    "stage": "idle",
    "draft": {},
    "quota": {
@@ -12,6 +21,6 @@
   }
  },
  "builds": {},
- "counter": 0,
+ "counter": 1,
  "initialized": true
 }

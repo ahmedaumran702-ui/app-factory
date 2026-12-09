@@ -111,4 +111,4 @@ jobs:
         if: ${{ always() && github.event.inputs.mode != 'once' }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run app-factory-bot.yml --ref main -f mode=serve || true
+        run: gh workflow run app-factory.yml --ref main -f mode=serve || true

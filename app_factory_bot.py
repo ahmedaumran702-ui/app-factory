@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -718,6 +719,23 @@ def save_state(state):
     os.replace(tmp, STATE_FILE)
 
 
+def git_push_state():
+    """Commit and push the state file so a restart resumes without duplicate replies."""
+    if os.environ.get("STATE_PUSH", "0") != "1":
+        return
+    def run(*a):
+        return subprocess.run(a, capture_output=True, text=True, timeout=120)
+    try:
+        run("git", "add", STATE_FILE)
+        if run("git", "commit", "-m", "state update [skip ci]").returncode != 0:
+            return
+        if run("git", "push").returncode != 0:
+            run("git", "pull", "--rebase", "--no-edit")
+            run("git", "push")
+    except Exception:
+        log("state push failed", traceback.format_exc())
+
+
 def today():
     return time.strftime("%Y-%m-%d")
 
@@ -1075,6 +1093,35 @@ def main():
         n = poll_once(state, 0)
         save_state(state)
         log("once done, updates:", n)
+        return
+
+    if "--serve" in args:
+        minutes = float(os.environ.get("SERVE_MINUTES", "330"))
+        deadline = time.time() + minutes * 60
+        stop = {"flag": False}
+
+        def _sig(signum, frame):
+            stop["flag"] = True
+
+        signal.signal(signal.SIGTERM, _sig)
+        signal.signal(signal.SIGINT, _sig)
+        log("serve started, max minutes:", minutes)
+        last_beat = time.time()
+        while not stop["flag"] and time.time() < deadline:
+            try:
+                n = poll_once(state, POLL_TIMEOUT)
+                if n:
+                    git_push_state()
+            except Exception:
+                log("loop error", traceback.format_exc())
+                time.sleep(5)
+            if time.time() - last_beat > 600:
+                last_beat = time.time()
+                log("heartbeat, offset", state.get("offset"), "left minutes",
+                    int((deadline - time.time()) / 60))
+        save_state(state)
+        git_push_state()
+        log("serve finished")
         return
 
     log("bot started")

@@ -1,5 +1,5 @@
 {
- "offset": 977024358,
+ "offset": 977024359,
  "users": {
   "8988809386": {
    "stage": "idle",
@@ -11,24 +11,31 @@
    "apps": []
   },
   "7784426496": {
-   "stage": "confirm",
-   "draft": {
-    "app_name": "قم بتثبيت تطبيقات كارس والصباح والمساء",
-    "sections": [
-     {
-      "title": "محتوى التطبيق يكون فيه",
-      "body": "محتوى التطبيق يكون فيه زر للتسبيح وزر يظهر عدد التسبيحات"
-     }
-    ]
-   },
+   "stage": "idle",
+   "draft": {},
    "quota": {
     "day": "2026-12-09",
-    "count": 0
+    "count": 1
    },
-   "apps": []
+   "apps": [
+    {
+     "id": "b0002",
+     "name": "قم بتثبيت تطبيقات كارس والصباح والمساء",
+     "pkg": "com.appfactory.u426496.appbae7d",
+     "at": 1796836786,
+     "size": 0.01
+    }
+   ]
   }
  },
- "builds": {},
- "counter": 1,
+ "builds": {
+  "b0002": {
+   "chat": 7784426496,
+   "pkg": "com.appfactory.u426496.appbae7d",
+   "name": "قم بتثبيت تطبيقات كارس والصباح والمساء",
+   "ok": true
+  }
+ },
+ "counter": 2,
  "initialized": true
 }

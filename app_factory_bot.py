@@ -1965,10 +1965,13 @@ def handle_update(state, update):
             send(chat_id, "بجهز طلبك... ⏳")
             spec = ai_spec(text)
             if spec:
-                if re.search(r"سبح|تسبيح|عداد|عدّاد|counter", text):
+                if re.search(r"لعبة|لعبه|game", text):
+                    spec["type"] = "game"
+                    spec["sections"] = []
+                elif re.search(r"سبح|تسبيح|عداد|عدّاد|counter", text):
                     spec["type"] = "counter"
                     spec["sections"] = []
-                elif re.search(r"لعبة|لعبه|أصوات|اصوات|موسيقى|game|sound", text):
+                elif re.search(r"أصوات|اصوات|موسيقى|sound", text):
                     spec["type"] = "game"
                     spec["sections"] = []
                 u["draft"] = {"app_name": spec["app_name"],

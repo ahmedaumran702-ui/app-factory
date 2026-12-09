@@ -410,7 +410,7 @@ def generate_project(spec, workdir, chat_id=0):
 
     titles = "".join("        <item>%s</item>\n" % escape(s.get("title", "")) for s in sections)
     bodies = "".join("        <item>%s</item>\n" % escape(s.get("body", "")) for s in sections)
-    about = spec.get("about") or "تم إنشاء هذا التطبيق تلقائيا."
+    about = spec.get("about") or "تم إنشاء هذا التطبيق بواسطة وكيل التطبيقات."
     with open(os.path.join(res, "values", "strings.xml"), "w", encoding="utf-8") as f:
         f.write('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n'
                 '    <string name="app_name">%s</string>\n'
@@ -737,7 +737,7 @@ def user(state, chat_id):
 # =====================================================================
 
 HELP = (
-    "أنا بوت بناء التطبيقات.\n"
+    "أنا وكيل التطبيقات.\n"
     "ابعت طلبك بكلامك العادي (مثال: عايز تطبيق عن أذكار الصباح والمساء)،"
     " وأنا أجهز المحتوى وأبنيلك ملف APK جاهز للتركيب.\n"
     "أو ابعت رابط موقع وأعملك تطبيق ليه.\n"
@@ -751,8 +751,8 @@ HELP = (
 )
 
 WELCOME = (
-    "أهلا بيك في بوت بناء التطبيقات 👋\n"
-    "ابعت /new وابدأ أول تطبيق ليك."
+    "أهلا بيك في وكيل التطبيقات 👋\n"
+    "ابعت طلبك بكلامك أو رسالة صوتية، وأنا أبنيلك تطبيق APK جاهز."
 )
 
 
@@ -835,7 +835,7 @@ def do_build(state, chat_id, u):
         "version": "1.0",
         "type": d.get("type", "content"),
         "url": d.get("url", ""),
-        "about": "تم بناء التطبيق بواسطة بوت بناء التطبيقات.",
+        "about": "تم بناء التطبيق بواسطة وكيل التطبيقات.",
         "sections": d.get("sections", []),
     }
     state["counter"] = state.get("counter", 0) + 1

@@ -825,7 +825,8 @@ VOICE_BY_STYLE = [
     (("رجالي", "رجل", "راجل", "ولد", "male"), "Charon"),
     (("أنثى", "انثى", "بنت", "نسائي", "female"), "Kore"),
     (("طفل", "صغير", "عيل", "child"), "Leda"),
-    (("حيوي", "حماس", "متحمس", "energetic"), "Puck"),
+    (("حماسي", "حماس", "متحمس", "قوي", "اقوى", "أقوى", "energetic"), "Fenrir"),
+    (("حيوي", "مرح", "energetic"), "Puck"),
     (("هادي", "هادئ", "ناعم", "calm", "soft"), "Achernar"),
     (("رسمي", "جدي", "مذيع", "formal"), "Alnilam"),
     (("ودود", "طبيعي", "صديق", "friendly"), "Achird"),
@@ -838,7 +839,13 @@ VOICE_SAMPLE = "أهلا بيك، ده صوتي الجديد. قولي تحب ن
 
 def wants_voice_change(text):
     t = (text or "").lower()
-    return any(w in t for w in VOICE_CHANGE_WORDS)
+    if any(w in t for w in VOICE_CHANGE_WORDS):
+        return True
+    # "غيّر لي صوتك"، "عايز صوتك يبقى أقوى" ...
+    if "صوتك" in t and any(v in t for v in ("غير", "غيّر", "تغير", "بدل", "بدّل", "خلي", "خلى",
+                                               "اقوى", "أقوى", "عايز")):
+        return True
+    return False
 
 
 def voice_menu():

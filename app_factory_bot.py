@@ -767,8 +767,9 @@ def user(state, chat_id):
 
 HELP = (
     "أنا " + BOT_TITLE + ".\n"
-    "ابعت طلبك بكلامك العادي (مثال: عايز تطبيق عن أذكار الصباح والمساء)،"
-    " وأنا أجهز المحتوى وأبنيلك ملف APK جاهز للتركيب.\n"
+    "ابعت وصف التطبيق مرة واحدة بكلامك العادي (مثال: عايز تطبيق عن أذكار الصباح والمساء)،"
+    " وأنا أختار الاسم وأكتب المحتوى وأبنيلك ملف APK جاهز للتركيب.\n"
+    "لو عايز اسم تاني، اضغط غيّر الاسم قبل البناء أو اكتب: غيّر الاسم.\n"
     "أو ابعت رابط موقع وأعملك تطبيق ليه.\n"
     "وتقدر تبعت طلبك رسالة صوتية وأنا أسمعها وأبنيها.\n\n"
     "الأوامر:\n"
@@ -786,9 +787,12 @@ WELCOME = (
 
 
 def start_new(chat_id, u):
-    u["stage"] = "ask_name"
+    u["stage"] = "idle"
     u["draft"] = {}
-    send(chat_id, "اكتب اسم التطبيق اللي عايزه (مثال: أذكار الصباح والمساء).")
+    send(chat_id,
+         "ابعت وصف التطبيق اللي عايزه في رسالة واحدة (كلام عادي أو رسالة صوتية)،"
+         " وأنا هختار الاسم وأكتب المحتوى وأبني لك الـAPK.\n\n"
+         "مثال: عايز تطبيق أذكار الصباح والمساء فيه الأذكار والأدعية.")
 
 
 def ask_content(chat_id, u):
@@ -841,7 +845,8 @@ def confirm_screen(chat_id, u):
         lines.append("المحتوى ده مولّد بالذكاء الاصطناعي، راجعه قبل النشر.")
     lines.append("أبني التطبيق؟")
     rows = [[{"text": "ابنِ التطبيق ✅", "callback_data": "build"},
-             {"text": "الغاء", "callback_data": "cancel"}]]
+             {"text": "غيّر الاسم", "callback_data": "rename"}],
+            [{"text": "الغاء", "callback_data": "cancel"}]]
     if d.get("ai"):
         rows.append([{"text": "اكتب المحتوى بنفسي", "callback_data": "manual"}])
     send(chat_id, "\n".join(lines), kb(rows))
@@ -942,6 +947,12 @@ def handle_update(state, update):
             else:
                 u["stage"] = "building"
                 do_build(state, chat_id, u)
+        elif data == "rename":
+            if u["stage"] != "confirm":
+                send(chat_id, "مفيش طلب جاهز. ابعت وصف التطبيق.")
+            else:
+                u["stage"] = "rename"
+                send(chat_id, "اكتب الاسم الجديد للتطبيق.")
         elif data == "manual":
             u["stage"] = "ask_content"
             ask_content(chat_id, u)
@@ -1010,6 +1021,19 @@ def handle_update(state, update):
         return
 
     stage = u.get("stage", "idle")
+    if stage == "confirm" and re.match(r"^(غيّر|غير|تغيير|بدل)\s+الاسم", text):
+        u["stage"] = "rename"
+        send(chat_id, "اكتب الاسم الجديد للتطبيق.")
+        return
+    if stage == "rename":
+        if len(text) < 2:
+            send(chat_id, "الاسم قصير. اكتب اسم أوضح.")
+            return
+        u["draft"]["app_name"] = text[:60]
+        u["stage"] = "confirm"
+        send(chat_id, "تمام، الاسم بقى: %s" % u["draft"]["app_name"])
+        confirm_screen(chat_id, u)
+        return
     if stage == "ask_name":
         if len(text) < 2:
             send(chat_id, "الاسم قصير. اكتب اسم أوضح.")

@@ -1071,9 +1071,9 @@ def main():
         print("OK", apk, pkg, os.path.getsize(apk))
         return
 
-    if BOT_TOKEN in ("", "ضع-توكن-البوت-هنا"):
-        print("حط توكن البوت في BOT_TOKEN أو في متغير البيئة BOT_TOKEN")
-        sys.exit(1)
+    if not BOT_TOKEN or BOT_TOKEN == "ضع-توكن-البوت-هنا":
+        print("BOT_TOKEN مش متظبط، مفيش حاجة تتعمل في الدورة دي.")
+        return
 
     state = load_state()
     if "--once" in args:

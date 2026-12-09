@@ -1,5 +1,5 @@
 {
- "offset": 977024377,
+ "offset": 977024378,
  "users": {
   "8988809386": {
    "stage": "idle",
@@ -11,7 +11,7 @@
    "apps": []
   },
   "7784426496": {
-   "stage": "credit",
+   "stage": "confirm",
    "draft": {
     "app_name": "سجل التطبيقات",
     "sections": [
@@ -21,7 +21,8 @@
      }
     ],
     "type": "content",
-    "ai": true
+    "ai": true,
+    "credit": "أنا بسألك إيه آخر تطبيق أنت بنيتهولي؟"
    },
    "quota": {
     "day": "2026-12-09",

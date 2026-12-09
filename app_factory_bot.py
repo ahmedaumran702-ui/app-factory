@@ -1090,7 +1090,7 @@ def main():
         outdir = args[2] if len(args) > 2 else "/tmp/appfactory_build"
         with open(spec_path, encoding="utf-8") as f:
             spec = json.load(f)
-        apk, pkg = build_apk(spec, outdir)
+        apk, pkg = build_apk(spec, outdir, keystore=KEYSTORE_PATH)
         print("OK", apk, pkg, os.path.getsize(apk))
         return
 
